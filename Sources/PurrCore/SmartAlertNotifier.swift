@@ -73,8 +73,20 @@ enum ProcessActions {
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
 
+    /// A cached PID may be reused after the process exits. Verify the start time before signalling
+    /// so a click can never terminate an unrelated app.
+    private static func verifiedPID(_ sample: ProcessGroupSample) -> Int32? {
+        guard sample.canTerminate, let pid = sample.representativePID, pid > 1 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        if let seconds = sample.representativeStartSeconds, info.pbi_start_tvsec != seconds { return nil }
+        if let micros = sample.representativeStartMicroseconds, info.pbi_start_tvusec != micros { return nil }
+        return pid
+    }
+
     static func quit(_ sample: ProcessGroupSample) {
-        guard sample.canTerminate, let pid = sample.representativePID, pid > 1 else { return }
+        guard let pid = verifiedPID(sample) else { return }
         if let running = NSRunningApplication(processIdentifier: pid) {
             if !running.terminate() {
                 _ = Darwin.kill(pid, SIGTERM)
@@ -85,7 +97,7 @@ enum ProcessActions {
     }
 
     static func confirmAndForceQuit(_ sample: ProcessGroupSample) {
-        guard sample.canTerminate, let pid = sample.representativePID, pid > 1 else { return }
+        guard let pid = verifiedPID(sample) else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = tr("Принудительно завершить «%@»?", tr(sample.displayName))

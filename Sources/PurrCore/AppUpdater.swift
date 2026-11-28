@@ -232,7 +232,7 @@ final class AppUpdater: ObservableObject {
             let unpackDir = stagingDir.appendingPathComponent("unpacked", isDirectory: true)
             try FileManager.default.createDirectory(at: unpackDir, withIntermediateDirectories: true)
 
-            try runProcess("/usr/bin/ditto", arguments: ["-x", "-k", zipURL.path, unpackDir.path])
+            try await runProcess("/usr/bin/ditto", arguments: ["-x", "-k", zipURL.path, unpackDir.path])
 
             let extractedApp = unpackDir.appendingPathComponent("PurrCore.app", isDirectory: true)
             let executableURL = extractedApp.appendingPathComponent("Contents/MacOS/PurrCore")
@@ -255,8 +255,8 @@ final class AppUpdater: ObservableObject {
                 return
             }
 
-            _ = try? runProcess("/usr/bin/xattr", arguments: ["-cr", extractedApp.path])
-            try runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", extractedApp.path])
+            _ = try? await runProcess("/usr/bin/xattr", arguments: ["-cr", extractedApp.path])
+            try await runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", extractedApp.path])
 
             state = .installing(progressText: tr("Перезапускаю обновлённый PurrCore…"))
             await AppServices.shared.model.prepareForTermination()
@@ -278,7 +278,14 @@ final class AppUpdater: ObservableObject {
     }
 
     @discardableResult
-    private func runProcess(_ launchPath: String, arguments: [String]) throws -> String {
+    /// Helpers run off the main actor so a slow `ditto` or `codesign` cannot freeze the menu bar.
+    private func runProcess(_ launchPath: String, arguments: [String]) async throws -> String {
+        try await Task.detached(priority: .userInitiated) {
+            try Self.runProcessSync(launchPath, arguments: arguments)
+        }.value
+    }
+
+    private nonisolated static func runProcessSync(_ launchPath: String, arguments: [String]) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: launchPath)
         process.arguments = arguments

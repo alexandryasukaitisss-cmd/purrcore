@@ -30,6 +30,8 @@ public actor SystemSampler {
         var residentBytes: UInt64
         var processCount: Int
         var representativePID: Int32?
+        var representativeStartSeconds: UInt64?
+        var representativeStartMicroseconds: UInt64?
         var representativePriority: Int
         var representativeWeight: Double
         var bundlePath: String?
@@ -331,6 +333,11 @@ public actor SystemSampler {
         return String(cString: buffer)
     }
 
+    private var lastCPUValid = true
+    private var lastMemoryValid = true
+    private var lastNetworkValid = true
+    private var lastDiskValid = true
+
     public func sample(includeProcesses: Bool) -> SystemSnapshot {
         let date = Date()
         let timestamp = date.timeIntervalSince1970
@@ -366,7 +373,13 @@ public actor SystemSampler {
             network: network,
             disk: disk,
             thermalState: thermalState(),
-            processes: lastProcessGroups
+            processes: lastProcessGroups,
+            availability: MetricAvailability(
+                cpu: lastCPUValid,
+                memory: lastMemoryValid,
+                network: lastNetworkValid,
+                disk: lastDiskValid
+            )
         )
     }
 
@@ -443,7 +456,8 @@ public actor SystemSampler {
                 host_statistics(hostPort, HOST_CPU_LOAD_INFO, rebound, &count)
             }
         }
-        guard result == KERN_SUCCESS else { return 0 }
+        guard result == KERN_SUCCESS else { lastCPUValid = false; return 0 }
+        lastCPUValid = true
 
         let current = CPUTicks(
             user: UInt64(info.cpu_ticks.0),
@@ -472,6 +486,7 @@ public actor SystemSampler {
         let total = ProcessInfo.processInfo.physicalMemory
         let swapUsed = sampleSwapUsed()
         let kernelPressure = sampleKernelMemoryPressure()
+        lastMemoryValid = result == KERN_SUCCESS
         guard result == KERN_SUCCESS else {
             return MemorySnapshot(
                 totalBytes: total,
@@ -516,9 +531,12 @@ public actor SystemSampler {
 
     private func sampleNetworkTotals() -> (read: UInt64, write: UInt64) {
         if let totals64 = sampleNetworkTotals64() {
+            lastNetworkValid = true
             return totals64
         }
-        return sampleNetworkTotalsLegacy()
+        let legacy = sampleNetworkTotalsLegacy()
+        lastNetworkValid = legacy.read > 0 || legacy.write > 0
+        return legacy
     }
 
     private func sampleNetworkTotals64() -> (read: UInt64, write: UInt64)? {
@@ -580,9 +598,10 @@ public actor SystemSampler {
     }
 
     private func sampleDiskTotals() -> (read: UInt64, write: UInt64) {
-        guard let matching = IOServiceMatching("IOBlockStorageDriver") else { return (0, 0) }
+        guard let matching = IOServiceMatching("IOBlockStorageDriver") else { lastDiskValid = false; return (0, 0) }
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+            lastDiskValid = false
             return (0, 0)
         }
         defer { IOObjectRelease(iterator) }
@@ -759,6 +778,8 @@ public actor SystemSampler {
                     || (repPriority == accumulator.representativePriority && repWeight > accumulator.representativeWeight))
                 {
                     accumulator.representativePID = pid
+                    accumulator.representativeStartSeconds = bsdInfo.pbi_start_tvsec
+                    accumulator.representativeStartMicroseconds = bsdInfo.pbi_start_tvusec
                     accumulator.representativePriority = repPriority
                     accumulator.representativeWeight = repWeight
                     accumulator.canTerminate = true
@@ -774,6 +795,8 @@ public actor SystemSampler {
                     residentBytes: memoryFootprintBytes,
                     processCount: 1,
                     representativePID: terminable ? pid : nil,
+                    representativeStartSeconds: terminable ? bsdInfo.pbi_start_tvsec : nil,
+                    representativeStartMicroseconds: terminable ? bsdInfo.pbi_start_tvusec : nil,
                     representativePriority: terminable ? repPriority : -1,
                     representativeWeight: terminable ? repWeight : -1,
                     bundlePath: appBundle,
@@ -799,6 +822,8 @@ public actor SystemSampler {
                 residentBytes: value.residentBytes,
                 processCount: value.processCount,
                 representativePID: value.representativePID,
+                representativeStartSeconds: value.representativeStartSeconds,
+                representativeStartMicroseconds: value.representativeStartMicroseconds,
                 bundlePath: value.bundlePath,
                 canTerminate: value.canTerminate && value.representativePID != nil
             )

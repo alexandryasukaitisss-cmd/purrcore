@@ -158,15 +158,15 @@ enum StatusMetric: String, CaseIterable, Identifiable {
     func menuBarValue(for snapshot: SystemSnapshot) -> String {
         switch self {
         case .cpu:
-            MetricFormat.percent(snapshot.cpuPercent)
+            snapshot.availability.cpu ? MetricFormat.percent(snapshot.cpuPercent) : "—"
         case .gpu:
             snapshot.gpuPercent.map { "GPU \(MetricFormat.percent($0))" } ?? "GPU —"
         case .memory:
-            "RAM \(MetricFormat.percent(snapshot.memory.usedFraction * 100))"
+            snapshot.availability.memory ? "RAM \(MetricFormat.percent(snapshot.memory.usedFraction * 100))" : "RAM —"
         case .network:
-            "↕ \(MetricFormat.compactRate(snapshot.network.downloadBytesPerSecond + snapshot.network.uploadBytesPerSecond))"
+            snapshot.availability.network ? "↕ \(MetricFormat.compactRate(snapshot.network.downloadBytesPerSecond + snapshot.network.uploadBytesPerSecond))" : "↕ —"
         case .disk:
-            "SSD \(MetricFormat.compactRate(snapshot.disk.downloadBytesPerSecond + snapshot.disk.uploadBytesPerSecond))"
+            snapshot.availability.disk ? "SSD \(MetricFormat.compactRate(snapshot.disk.downloadBytesPerSecond + snapshot.disk.uploadBytesPerSecond))" : "SSD —"
         case .thermal:
             MetricFormat.thermal(snapshot.thermalState)
         case .none:
@@ -674,17 +674,20 @@ final class AppModel: ObservableObject {
             let sampled = await sampler.sample(includeProcesses: includeProcesses)
             snapshot = sampled
 
-            let restEnabled = UserDefaults.standard.bool(forKey: AppDefaults.restWhenIdle)
-            let restEval = CatSpeedPolicy.evaluateRestState(
-                cpuPercent: sampled.cpuPercent,
-                idleSince: idleSince,
-                now: sampled.timestamp,
-                currentlyResting: isPetResting,
-                restWhenIdleEnabled: restEnabled
-            )
-            idleSince = restEval.updatedIdleSince
-            if isPetResting != restEval.resting {
-                isPetResting = restEval.resting
+            // A failed CPU read must not look like an idle machine: keep the current rest state.
+            if sampled.availability.cpu {
+                let restEnabled = UserDefaults.standard.bool(forKey: AppDefaults.restWhenIdle)
+                let restEval = CatSpeedPolicy.evaluateRestState(
+                    cpuPercent: sampled.cpuPercent,
+                    idleSince: idleSince,
+                    now: sampled.timestamp,
+                    currentlyResting: isPetResting,
+                    restWhenIdleEnabled: restEnabled
+                )
+                idleSince = restEval.updatedIdleSince
+                if isPetResting != restEval.resting {
+                    isPetResting = restEval.resting
+                }
             }
 
             if isSSDSurfaceActive && Date().timeIntervalSince(lastSSDHealthRefresh) >= 60 {
@@ -693,7 +696,7 @@ final class AppModel: ObservableObject {
             if tick == 0 || tick.isMultiple(of: 60) || (includeProcesses && activeSurfaces.contains(.popover)) {
                 ssd = StorageAndPowerSampler.sampleSSD()
             }
-            if UserDefaults.standard.bool(forKey: AppDefaults.smartAlertsEnabled) {
+            if sampled.availability.cpu, UserDefaults.standard.bool(forKey: AppDefaults.smartAlertsEnabled) {
                 let alertEvents = smartAlertTracker.evaluate(
                     snapshot: sampled,
                     ssd: ssd,

@@ -120,6 +120,8 @@ public struct ProcessGroupSample: Identifiable, Codable, Equatable, Sendable {
     public let residentBytes: UInt64
     public let processCount: Int
     public let representativePID: Int32?
+    public let representativeStartSeconds: UInt64?
+    public let representativeStartMicroseconds: UInt64?
     public let bundlePath: String?
     public let canTerminate: Bool
 
@@ -132,6 +134,8 @@ public struct ProcessGroupSample: Identifiable, Codable, Equatable, Sendable {
         residentBytes: UInt64,
         processCount: Int,
         representativePID: Int32? = nil,
+        representativeStartSeconds: UInt64? = nil,
+        representativeStartMicroseconds: UInt64? = nil,
         bundlePath: String? = nil,
         canTerminate: Bool = false
     ) {
@@ -143,12 +147,29 @@ public struct ProcessGroupSample: Identifiable, Codable, Equatable, Sendable {
         self.residentBytes = residentBytes
         self.processCount = max(processCount, 1)
         self.representativePID = representativePID
+        self.representativeStartSeconds = representativeStartSeconds
+        self.representativeStartMicroseconds = representativeStartMicroseconds
         self.bundlePath = bundlePath
         self.canTerminate = canTerminate
     }
 
     public func equivalentCores(totalCores: Int) -> Double {
         cpuPercent / 100.0 * Double(max(totalCores, 1))
+    }
+}
+
+/// A failed read must never be rendered as a real zero.
+public struct MetricAvailability: Codable, Equatable, Sendable {
+    public var cpu: Bool
+    public var memory: Bool
+    public var network: Bool
+    public var disk: Bool
+
+    public init(cpu: Bool = true, memory: Bool = true, network: Bool = true, disk: Bool = true) {
+        self.cpu = cpu
+        self.memory = memory
+        self.network = network
+        self.disk = disk
     }
 }
 
@@ -164,6 +185,7 @@ public struct SystemSnapshot: Codable, Equatable, Sendable {
     public let disk: ThroughputSnapshot
     public let thermalState: ThermalLevel
     public let processes: [ProcessGroupSample]
+    public let availability: MetricAvailability
 
     public init(
         timestamp: Date,
@@ -176,7 +198,8 @@ public struct SystemSnapshot: Codable, Equatable, Sendable {
         network: ThroughputSnapshot,
         disk: ThroughputSnapshot,
         thermalState: ThermalLevel,
-        processes: [ProcessGroupSample]
+        processes: [ProcessGroupSample],
+        availability: MetricAvailability = MetricAvailability()
     ) {
         self.timestamp = timestamp
         self.cpuPercent = min(max(cpuPercent, 0), 100)
@@ -189,6 +212,7 @@ public struct SystemSnapshot: Codable, Equatable, Sendable {
         self.disk = disk
         self.thermalState = thermalState
         self.processes = processes
+        self.availability = availability
     }
 
     public var hasHeterogeneousCores: Bool {

@@ -134,7 +134,7 @@ struct MenuPanel: View {
             Spacer(minLength: 6)
 
             VStack(alignment: .trailing, spacing: 4) {
-                Text(MetricFormat.percent(model.snapshot.cpuPercent))
+                Text(model.snapshot.availability.cpu ? MetricFormat.percent(model.snapshot.cpuPercent) : "—")
                     .font(.system(size: 20, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(.primary)
@@ -239,7 +239,7 @@ struct MenuPanel: View {
         if let gpu = model.snapshot.gpuPercent {
             cells.append(("GPU", MetricFormat.percent(gpu), .primary))
         }
-        cells.append((tr("Сеть ↓"), MetricFormat.compactRate(model.snapshot.network.downloadBytesPerSecond), .primary))
+        cells.append((tr("Сеть ↓"), model.snapshot.availability.network ? MetricFormat.compactRate(model.snapshot.network.downloadBytesPerSecond) : "—", .primary))
         cells.append((tr("Диск"), MetricFormat.compactRate(model.snapshot.disk.downloadBytesPerSecond + model.snapshot.disk.uploadBytesPerSecond), .primary))
         cells.append((tr("Тепло"), MetricFormat.thermal(model.snapshot.thermalState), MetricFormat.thermalColor(model.snapshot.thermalState)))
 

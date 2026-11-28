@@ -268,6 +268,11 @@ final class AppUpdater: ObservableObject {
             scheduleApplicationTermination()
         } catch {
             try? FileManager.default.removeItem(at: stagingDir)
+            // Termination preparation already stopped monitoring; a failed launcher must not
+            // leave the app alive with a frozen menu bar.
+            if AppServices.shared.model.hasPreparedForTermination {
+                AppServices.shared.model.cancelTerminationPreparation()
+            }
             state = .failed(tr("Ошибка обновления: %@", error.localizedDescription))
         }
     }
@@ -281,8 +286,16 @@ final class AppUpdater: ObservableObject {
         process.standardOutput = pipe
         process.standardError = pipe
         try process.run()
+        // Drain while the child runs (a full pipe would otherwise block it forever) and cap the
+        // wait so a wedged helper cannot freeze the main actor indefinitely.
+        let watchdog = DispatchWorkItem {
+            if process.isRunning { process.terminate() }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 180, execute: watchdog)
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        watchdog.cancel()
+        let output = String(data: data, encoding: .utf8) ?? ""
         guard process.terminationStatus == 0 else {
             throw NSError(
                 domain: "PurrCoreUpdater",
@@ -328,19 +341,28 @@ final class AppUpdater: ObservableObject {
           sleep 0.2
         fi
 
-        rm -rf "$BACKUP_APP"
+        rm -rf "$BACKUP_APP" || exit 1
         if [ -d "$TARGET_APP" ]; then
           mv "$TARGET_APP" "$BACKUP_APP" || exit 1
         fi
 
         if /usr/bin/ditto "$NEW_APP" "$TARGET_APP"; then
           /usr/bin/xattr -cr "$TARGET_APP" >/dev/null 2>&1 || /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" >/dev/null 2>&1 || true
-          rm -rf "$BACKUP_APP"
-          /usr/bin/open -n "$TARGET_APP" || /usr/bin/open "$TARGET_APP"
-          rm -rf "$STAGING_DIR"
+          if /usr/bin/open -n "$TARGET_APP" || /usr/bin/open "$TARGET_APP"; then
+            rm -rf "$BACKUP_APP"
+            rm -rf "$STAGING_DIR"
+          else
+            rm -rf "$TARGET_APP" || exit 1
+            if [ -d "$BACKUP_APP" ]; then
+              mv "$BACKUP_APP" "$TARGET_APP" && /usr/bin/open "$TARGET_APP"
+            fi
+            exit 1
+          fi
         else
+          # ditto can leave a partial bundle behind; moving the backup onto that path would nest it.
+          rm -rf "$TARGET_APP" || exit 1
           if [ -d "$BACKUP_APP" ]; then
-            mv "$BACKUP_APP" "$TARGET_APP"
+            mv "$BACKUP_APP" "$TARGET_APP" && /usr/bin/open "$TARGET_APP"
           fi
           exit 1
         fi
@@ -362,7 +384,7 @@ final class AppUpdater: ObservableObject {
     }
 
     private func scheduleApplicationTermination() {
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.5) {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 12) {
             Darwin.exit(0)
         }
         let mainLoop = CFRunLoopGetMain()

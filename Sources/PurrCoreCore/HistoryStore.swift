@@ -308,7 +308,16 @@ public actor HistoryStore {
     }
 
     public func checkpointAndTruncate() throws {
-        try execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        // PRAGMA wal_checkpoint returns (busy, log, checkpointed). A busy checkpoint still
+        // returns SQLITE_OK, so sqlite3_exec would silently report success.
+        let statement = try prepare("PRAGMA wal_checkpoint(TRUNCATE);")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else {
+            throw HistoryStoreError.sqlite(message: "WAL checkpoint did not return a result row")
+        }
+        guard sqlite3_column_int(statement, 0) == 0 else {
+            throw HistoryStoreError.sqlite(message: "WAL checkpoint is busy")
+        }
     }
 
     /// Only completed sessions expire. The active discharge is always preserved.

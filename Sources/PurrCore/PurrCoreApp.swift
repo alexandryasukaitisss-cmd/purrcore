@@ -206,6 +206,8 @@ final class AppServices {
 final class PurrCoreAppDelegate: NSObject, NSApplicationDelegate {
     private var statusController: StatusItemController?
     private var terminationReplyPending = false
+    private var terminationReplySent = false
+    private let terminationReplyGuard = ReplyOnce()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let arguments = ProcessInfo.processInfo.arguments
@@ -272,19 +274,45 @@ final class PurrCoreAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         statusController?.closePopoverImmediately()
-        if AppServices.shared.model.hasPreparedForTermination {
-            return .terminateNow
-        }
+        if terminationReplySent { return .terminateNow }
         guard !terminationReplyPending else { return .terminateLater }
+        if AppServices.shared.model.hasPreparedForTermination { return .terminateNow }
         terminationReplyPending = true
-        AppServices.shared.model.beginTerminationPreparation {
+        // A hung SQLite flush must never block quit forever; macOS gives apps a short budget on
+        // shutdown, and an unbounded wait looks exactly like the updater bug this release fixes.
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 8) { [weak self, weak sender] in
             let mainLoop = CFRunLoopGetMain()
             CFRunLoopPerformBlock(mainLoop, CFRunLoopMode.commonModes.rawValue) {
-                NSApp.reply(toApplicationShouldTerminate: true)
+                MainActor.assumeIsolated {
+                    guard let sender else { return }
+                    self?.replyToTermination(sender)
+                }
+            }
+            CFRunLoopWakeUp(mainLoop)
+        }
+        // Last-resort backstop: if AppKit's nested termination loop never drains our blocks,
+        // the reply above never runs and quit hangs forever. The flush is already capped at 4s.
+        let replyGuard = terminationReplyGuard
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15) {
+            if !replyGuard.isClaimed { Darwin.exit(0) }
+        }
+        AppServices.shared.model.beginTerminationPreparation { [weak self, weak sender] in
+            let mainLoop = CFRunLoopGetMain()
+            CFRunLoopPerformBlock(mainLoop, CFRunLoopMode.commonModes.rawValue) {
+                MainActor.assumeIsolated {
+                    guard let sender else { return }
+                    self?.replyToTermination(sender)
+                }
             }
             CFRunLoopWakeUp(mainLoop)
         }
         return .terminateLater
+    }
+
+    private func replyToTermination(_ sender: NSApplication) {
+        guard terminationReplyGuard.claim() else { return }
+        terminationReplySent = true
+        sender.reply(toApplicationShouldTerminate: true)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -305,25 +333,40 @@ final class PurrCoreAppDelegate: NSObject, NSApplicationDelegate {
     private func terminateExistingInstances(bundleID: String) {
         let currentPID = ProcessInfo.processInfo.processIdentifier
         let duplicates = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            .filter { $0.processIdentifier != currentPID && !$0.isTerminated && kill($0.processIdentifier, 0) == 0 }
+            .filter { $0.processIdentifier != currentPID && !$0.isTerminated }
         guard !duplicates.isEmpty else { return }
 
-        for app in duplicates {
+        // Only a build that was replaced under a still-running process may be taken over.
+        // A healthy instance of the same bundle keeps ownership; the new process gives way.
+        let replacedUnderRunningProcess = duplicates.filter(wasReplacedSinceLaunch)
+        guard !replacedUnderRunningProcess.isEmpty else {
+            exit(0)
+        }
+        for app in replacedUnderRunningProcess {
             _ = app.terminate()
         }
-        waitForProcessesToExit(duplicates, timeout: 0.8)
-
-        for app in duplicates where !app.isTerminated && kill(app.processIdentifier, 0) == 0 {
+        waitForProcessesToExit(replacedUnderRunningProcess, timeout: 5)
+        for app in replacedUnderRunningProcess where !app.isTerminated && kill(app.processIdentifier, 0) == 0 {
             _ = app.forceTerminate()
-            _ = kill(app.processIdentifier, SIGKILL)
         }
-        waitForProcessesToExit(duplicates, timeout: 0.8)
+        waitForProcessesToExit(replacedUnderRunningProcess, timeout: 1)
+    }
+
+    /// True when the executable on disk is newer than the running process, i.e. an update
+    /// replaced the bundle while the old image was still alive.
+    private func wasReplacedSinceLaunch(_ app: NSRunningApplication) -> Bool {
+        guard let launched = app.launchDate,
+              let executable = app.executableURL?.resolvingSymlinksInPath().path,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: executable),
+              let modified = attributes[.modificationDate] as? Date
+        else { return false }
+        return modified > launched
     }
 
     private func waitForProcessesToExit(_ apps: [NSRunningApplication], timeout: TimeInterval) {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline,
-              apps.contains(where: { kill($0.processIdentifier, 0) == 0 })
+              apps.contains(where: { !$0.isTerminated && kill($0.processIdentifier, 0) == 0 })
         {
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         }

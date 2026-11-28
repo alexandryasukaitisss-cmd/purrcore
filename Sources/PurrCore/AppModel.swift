@@ -5,6 +5,43 @@ import OSLog
 import PurrCoreCore
 import SwiftUI
 
+/// Runs a callback at most once when a timeout and a real completion race each other.
+final class ResumeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+
+    func run(_ body: () -> Void) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
+        finished = true
+        lock.unlock()
+        body()
+    }
+}
+
+/// Cross-thread "only one termination reply" gate.
+final class ReplyOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+
+    var isClaimed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return claimed
+    }
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
+    }
+}
+
 enum AppDefaults {
     static let animationEnabled = "animationEnabled"
     static let restWhenIdle = "restWhenIdle"
@@ -208,6 +245,8 @@ final class AppModel: ObservableObject {
     private var diskObserver: SSDDiskObserver?
     private var isPreparingForTermination = false
     private(set) var hasPreparedForTermination = false
+    private var isTerminationPreparationFinished = false
+    private var terminationWaiters: [@Sendable () -> Void] = []
     private var activeSurfaces: Set<ActiveSurface> = []
     private var forceProcessSampleNextTick = false
     private var idleSince: Date?
@@ -468,18 +507,23 @@ final class AppModel: ObservableObject {
 
     func prepareForTermination() async {
         await withCheckedContinuation { continuation in
-            beginTerminationPreparation {
-                continuation.resume()
-            }
+            let once = ResumeOnce()
+            let resume: @Sendable () -> Void = { once.run { continuation.resume() } }
+            // The updater must never await a hung SQLite flush forever; it already owns a
+            // watchdog after this point, and the user is waiting on a relaunch.
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 8, execute: resume)
+            beginTerminationPreparation(completion: resume)
         }
     }
 
     func beginTerminationPreparation(completion: @escaping @Sendable () -> Void) {
-        guard !isPreparingForTermination else {
+        if isTerminationPreparationFinished {
             hasPreparedForTermination = true
             completion()
             return
         }
+        terminationWaiters.append(completion)
+        guard !isPreparingForTermination else { return }
         isPreparingForTermination = true
         monitorTask?.cancel()
         ssdDebounceTask?.cancel()
@@ -487,23 +531,48 @@ final class AppModel: ObservableObject {
         battery = currentBattery
         usageTracker.suspend(at: .now, battery: currentBattery)
         let batch = usageTracker.persistenceBatch()
-        usageTracker.acknowledgePersistence(of: batch)
-        hasPreparedForTermination = true
         guard let store else {
-            completion()
+            finishTerminationPreparation()
             return
         }
         let logger = usageLogger
+        let finishingModel = self
         Task.detached(priority: .userInitiated) {
+            let saved: Bool
             do {
                 try await store.saveUsageBatch(batch)
                 try await store.checkpointAndTruncate()
                 logger.info("Termination: usage state flushed and WAL truncated")
+                saved = true
             } catch {
                 logger.error("Termination flush failed: \(error.localizedDescription, privacy: .public)")
+                saved = false
             }
-            completion()
+            await MainActor.run {
+                // A failed write keeps the batch pending for the next tick instead of claiming
+                // it was persisted.
+                finishingModel.finishTerminationPreparation(acknowledge: saved ? batch : nil)
+            }
         }
+    }
+
+    func cancelTerminationPreparation() {
+        guard isPreparingForTermination || isTerminationPreparationFinished else { return }
+        isPreparingForTermination = false
+        isTerminationPreparationFinished = false
+        hasPreparedForTermination = false
+        terminationWaiters.removeAll()
+        usageTracker.resume(at: .now, battery: StorageAndPowerSampler.sampleBattery())
+        start()
+    }
+
+    private func finishTerminationPreparation(acknowledge batch: UsagePersistenceBatch? = nil) {
+        isTerminationPreparationFinished = true
+        hasPreparedForTermination = true
+        if let batch { usageTracker.acknowledgePersistence(of: batch) }
+        let waiters = terminationWaiters
+        terminationWaiters.removeAll()
+        waiters.forEach { $0() }
     }
 
     func refreshSSDHealthIfStale(threshold: TimeInterval) {

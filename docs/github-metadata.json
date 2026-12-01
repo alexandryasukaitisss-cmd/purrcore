@@ -1,7 +1,7 @@
 {
   "name": "purrcore",
-  "description": "Native macOS menu bar monitor: running pet + Pet Studio, CPU/GPU/RAM/SSD, zero-root USB-C/Thunderbolt port map, EDID/Dock refresh diagnostics, and honest power.",
-  "description_ru": "Нативный монитор macOS в строке меню: свой бегущий питомец + Pet Studio, CPU/GPU/RAM/SSD, карта портов USB-C/Thunderbolt без root, проверка EDID/дока и честные ватты.",
+  "description": "Keep your own pet running in your macOS menu bar all day — paired with a lightweight CPU/GPU/RAM/SSD monitor, Pet Studio, zero-root USB-C/Thunderbolt port map, and EDID/Dock diagnostics.",
+  "description_ru": "Твой любимый питомец всегда на экране в строке меню macOS — плюс лёгкий монитор CPU/GPU/RAM/SSD, Студия питомца, карта портов USB-C/Thunderbolt без root и диагностика EDID/дока.",
   "topics": [
     "macos",
     "swift",

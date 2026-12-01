@@ -6,9 +6,11 @@
 
 [Русский](README.ru.md) · English
 
-PurrCore is a lightweight native macOS menu bar system & hardware monitor (**RunCat alternative** for Apple Silicon & macOS 14+): your menu-bar pet runs faster when the CPU is busy, while idle overhead stays around `0.0–0.1% CPU` and `~25 MB RAM`.
+**Keep your own pet right on your screen all day — running in your macOS menu bar at the pace of your Mac.**
 
-Open the popover for per-core `P`/`E` CPU load, plain-English explanations of ~65 macOS processes, Activity Monitor-aligned RAM/Swap metrics, awake-time tracking, read-only SSD SMART health, a built-in **Pet Studio** (no Photoshop or CLI needed), and a zero-root **Hardware & Ports** inspector with live USB-C/Thunderbolt topology, EDID refresh diagnostics, Dock A→B check, peripheral batteries, and honest wattage.
+PurrCore turns a single photo, GIF, or AI sprite sheet of **your actual cat, dog, or any pet** into a smooth, proportion-adapted menu-bar companion that speeds up when the CPU is busy and rests calmly when idle (`0.0–0.1% CPU`, `~25 MB RAM`, Apple Silicon & macOS 14+).
+
+Underneath sits a calm, native **RunCat alternative** and zero-root hardware monitor: per-core `P`/`E` CPU load, plain-English explanations of ~65 macOS processes, Activity Monitor-aligned RAM/Swap metrics, awake-time tracking, read-only SSD SMART health, a built-in **Pet Studio** (no Photoshop or CLI needed), and a **Hardware & Ports** inspector with live Mac + monitor + USB-C/Thunderbolt topology, EDID refresh diagnostics, Dock A→B check, peripheral batteries, and honest wattage.
 
 ![PurrCore menu bar popover](docs/screenshots/menu-panel.png)
 
@@ -29,7 +31,7 @@ Open the popover for per-core `P`/`E` CPU load, plain-English explanations of ~6
   - **Peripheral batteries with honest freshness:** Tracks wireless HID/Bluetooth batteries without resetting measurement age on repeated reads, preserving last known values on disconnect and never turning unknown into `0%`.
   - **Honest watts:** Single-snapshot battery flow (`V × I`) on MacBooks; honest unavailability on desktop Macs (never summing CPU+GPU as whole-Mac power), plus optional Home Assistant smart-plug power readout (token stored in macOS Keychain).
 - **Calm diagnostic status line:** Surfaces at most one verifiable fact in the popover (sustained high memory pressure ≥ 2 min, sustained high CPU, verified display Hz mismatch, or fresh low peripheral battery) and stays silent when nothing needs attention.
-- **Built-in Pet Studio:** Drop or paste (`⌘V`) any sprite sheet (`4×2`, `1×8`, `3×3`, custom), animated GIF/APNG, or single pet photo (PNG, JPEG, WebP, HEIC, TIFF). Auto-detects grids or single photos, trims uneven AI margins, removes solid or fake-checkerboard backgrounds (with white/black fur protection, Vision mask, and a «What was removed?» mask check), aligns paws, and includes a universal prompt for **any AI chat** (ChatGPT, Gemini, Claude, Grok).
+- **Built-in Pet Studio (your own pet on screen all day):** Drop or paste (`⌘V`) any sprite sheet (`4×2`, `1×8`, `2×4`, `3×3`, custom), animated GIF/APNG, or single pet photo (PNG, JPEG, WebP, HEIC, TIFF). Auto-detects grids or single photos, adapts menu bar width to any animal's proportions, cuts chromatic backgrounds + enclosed leg pockets without damaging white fur, runs 2-pass torso-core stabilization + scale equalization, provides an interactive frame filmstrip & 1-click **Smooth frame order**, and includes an upgraded 8-phase gait prompt for **any AI chat** (ChatGPT, Gemini, Claude, Grok).
 - **Local history, awake time & SSD health:** 7-day SQLite history (`1h`, `24h`, `7d`), awake-time and battery discharge tracking, on-demand read-only internal & external SSD SMART indicators.
 - **Instant language switch & in-app updates:** Switch between `System`, `English`, and `Русский` instantly without restarting, and update in 1 click directly from GitHub commits.
 
@@ -45,7 +47,7 @@ brew install --cask alexandryasukaitisss-cmd/tap/purrcore
 
 ### Option 2: Download prebuilt archive
 
-Download `PurrCore-0.7.3-macos-arm64.zip` from [GitHub Releases](https://github.com/alexandryasukaitisss-cmd/purrcore/releases/latest), unzip, and move `PurrCore.app` to `/Applications`.
+Download `PurrCore-0.7.5-macos-arm64.zip` from [GitHub Releases](https://github.com/alexandryasukaitisss-cmd/purrcore/releases/latest), unzip, and move `PurrCore.app` to `/Applications`.
 
 > [!NOTE]
 > **First launch on macOS (not Apple-notarized):** Prebuilt releases are ad-hoc signed, so macOS Gatekeeper will show *"Apple could not verify 'PurrCore' is free of malware"* on first launch. To open it once:

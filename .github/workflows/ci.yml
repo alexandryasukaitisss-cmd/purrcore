@@ -41,7 +41,7 @@ jobs:
   publish-latest:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [build]
-    runs-on: macos-26
+    runs-on: macos-15
     permissions:
       contents: write
     env:

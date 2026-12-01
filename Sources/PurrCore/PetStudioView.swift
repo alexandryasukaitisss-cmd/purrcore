@@ -672,55 +672,26 @@ private struct GridOverlay: View {
     let rows: Int
     let insetFraction: Double
 
+    private var safeColumns: Int { max(columns, 1) }
+    private var safeRows: Int { max(rows, 1) }
+
     var body: some View {
         GeometryReader { proxy in
-            let w = proxy.size.width
-            let h = proxy.size.height
-            let cellW = w / CGFloat(max(columns, 1))
-            let cellH = h / CGFloat(max(rows, 1))
+            let size = proxy.size
+            let cellW = size.width / CGFloat(safeColumns)
+            let cellH = size.height / CGFloat(safeRows)
 
             ZStack(alignment: .topLeading) {
-                Path { path in
-                    for c in 1..<max(columns, 1) {
-                        let x = CGFloat(c) * cellW
-                        path.move(to: CGPoint(x: x, y: 0))
-                        path.addLine(to: CGPoint(x: x, y: h))
-                    }
-                    for r in 1..<max(rows, 1) {
-                        let y = CGFloat(r) * cellH
-                        path.move(to: CGPoint(x: 0, y: y))
-                        path.addLine(to: CGPoint(x: w, y: y))
-                    }
-                }
-                .stroke(Color.accentColor.opacity(0.85), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                gridLinesPath(size: size, cellW: cellW, cellH: cellH)
+                    .stroke(Color.accentColor.opacity(0.85), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
 
                 if insetFraction > 0.005 {
-                    let insetX = cellW * CGFloat(insetFraction)
-                    let insetY = cellH * CGFloat(insetFraction)
-                    ForEach(0..<max(rows, 1), id: \.self) { r in
-                        ForEach(0..<max(columns, 1), id: \.self) { c in
-                            Rectangle()
-                                .stroke(Color.orange.opacity(0.75), lineWidth: 1)
-                                .frame(width: max(1, cellW - insetX * 2), height: max(1, cellH - insetY * 2))
-                                .offset(x: CGFloat(c) * cellW + insetX, y: CGFloat(r) * cellH + insetY)
-                        }
-                    }
+                    insetBoxesPath(cellW: cellW, cellH: cellH)
+                        .stroke(Color.orange.opacity(0.75), lineWidth: 1)
                 }
 
-                if columns * rows > 1 {
-                    ForEach(0..<max(rows, 1), id: \.self) { r in
-                        ForEach(0..<max(columns, 1), id: \.self) { c in
-                            let index = r * columns + c + 1
-                            Text("\(index)")
-                                .font(.system(size: 9, weight: .semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 3, style: .continuous))
-                                .offset(x: CGFloat(c) * cellW + 4, y: CGFloat(r) * cellH + 4)
-                        }
-                    }
+                if safeColumns * safeRows > 1 {
+                    cellLabels(cellW: cellW, cellH: cellH)
                 }
             }
             .overlay {
@@ -729,5 +700,57 @@ private struct GridOverlay: View {
             }
         }
         .allowsHitTesting(false)
+    }
+
+    private func gridLinesPath(size: CGSize, cellW: CGFloat, cellH: CGFloat) -> Path {
+        Path { path in
+            for c in 1..<safeColumns {
+                let x = CGFloat(c) * cellW
+                path.move(to: CGPoint(x: x, y: 0))
+                path.addLine(to: CGPoint(x: x, y: size.height))
+            }
+            for r in 1..<safeRows {
+                let y = CGFloat(r) * cellH
+                path.move(to: CGPoint(x: 0, y: y))
+                path.addLine(to: CGPoint(x: size.width, y: y))
+            }
+        }
+    }
+
+    private func insetBoxesPath(cellW: CGFloat, cellH: CGFloat) -> Path {
+        let insetX = cellW * CGFloat(insetFraction)
+        let insetY = cellH * CGFloat(insetFraction)
+        let boxW = max(1, cellW - insetX * 2)
+        let boxH = max(1, cellH - insetY * 2)
+        return Path { path in
+            for r in 0..<safeRows {
+                for c in 0..<safeColumns {
+                    let rect = CGRect(
+                        x: CGFloat(c) * cellW + insetX,
+                        y: CGFloat(r) * cellH + insetY,
+                        width: boxW,
+                        height: boxH
+                    )
+                    path.addRect(rect)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func cellLabels(cellW: CGFloat, cellH: CGFloat) -> some View {
+        let total = safeColumns * safeRows
+        ForEach(0..<total, id: \.self) { idx in
+            let r = idx / safeColumns
+            let c = idx % safeColumns
+            Text("\(idx + 1)")
+                .font(.system(size: 9, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(.white)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 3, style: .continuous))
+                .offset(x: CGFloat(c) * cellW + 4, y: CGFloat(r) * cellH + 4)
+        }
     }
 }

@@ -223,21 +223,111 @@ struct HardwareDashboard: View {
         }
     }
 
+    private var externalDisplays: [DisplayInspection] {
+        hardware.displays.filter { !$0.isBuiltIn }
+    }
+
+    private func isExternalDisplaySelected(_ display: DisplayInspection) -> Bool {
+        if case let .display(id) = selection, id == display.id { return true }
+        if case let .port(portID) = selection, display.matchedPortID == portID { return true }
+        return false
+    }
+
     private var macRootNode: some View {
-        VStack(spacing: 7) {
-            MacDeviceSilhouette(formFactor: hardware.macFormFactor)
-                .frame(width: 78, height: 50)
+        let externals = externalDisplays
+        let externalCount = externals.count
+        let anyExternalSelected = externals.contains(where: isExternalDisplaySelected)
+        let isMacBook = hardware.macFormFactor == .macBook
+
+        return VStack(spacing: 7) {
+            if externalCount == 0 {
+                MacDeviceSilhouette(formFactor: hardware.macFormFactor)
+                    .frame(width: 78, height: 50)
+                    .frame(width: 82)
+                    .anchorPreference(key: TopologyAnchorKey.self, value: .trailing) { anchor in
+                        ["mac-root": anchor]
+                    }
+            } else if isMacBook {
+                ZStack(alignment: .bottomLeading) {
+                    Group {
+                        if externalCount == 1 {
+                            ExternalMonitorSilhouette(
+                                screenSize: CGSize(width: 48, height: 28),
+                                stemSize: CGSize(width: 4, height: 4),
+                                footWidth: 14,
+                                isHighlighted: anyExternalSelected
+                            )
+                        } else {
+                            HStack(spacing: 3) {
+                                ForEach(Array(externals.prefix(2).enumerated()), id: \.offset) { _, disp in
+                                    ExternalMonitorSilhouette(
+                                        screenSize: CGSize(width: 30, height: 18),
+                                        stemSize: CGSize(width: 3, height: 3),
+                                        footWidth: 10,
+                                        isHighlighted: isExternalDisplaySelected(disp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+
+                    MacDeviceSilhouette(formFactor: .macBook)
+                        .frame(width: 64, height: 40)
+                        .frame(width: 82, alignment: .leading)
+                        .anchorPreference(key: TopologyAnchorKey.self, value: .trailing) { anchor in
+                            ["mac-root": anchor]
+                        }
+                }
+                .frame(width: 82, height: 76)
+            } else {
+                // Desktop Mac (Mac mini / Mac Studio / Mac Pro / iMac) with 1 or 2+ external displays above chassis.
+                VStack(spacing: 4) {
+                    if externalCount == 1 {
+                        ExternalMonitorSilhouette(
+                            screenSize: CGSize(width: 64, height: 37),
+                            stemSize: CGSize(width: 5, height: 4.5),
+                            footWidth: 18,
+                            isHighlighted: anyExternalSelected
+                        )
+                    } else {
+                        HStack(spacing: 4) {
+                            ForEach(Array(externals.prefix(2).enumerated()), id: \.offset) { _, disp in
+                                ExternalMonitorSilhouette(
+                                    screenSize: CGSize(width: 39, height: 23),
+                                    stemSize: CGSize(width: 3.5, height: 3.5),
+                                    footWidth: 12,
+                                    isHighlighted: isExternalDisplaySelected(disp)
+                                )
+                            }
+                        }
+                    }
+
+                    MacDeviceSilhouette(formFactor: hardware.macFormFactor)
+                        .frame(width: 78, height: hardware.macFormFactor == .macMini ? 28 : 42)
+                        .frame(width: 82)
+                        .anchorPreference(key: TopologyAnchorKey.self, value: .trailing) { anchor in
+                            ["mac-root": anchor]
+                        }
+                }
+            }
+
             Text(hardware.macModelLabel)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
         }
         .frame(width: 82)
-        .anchorPreference(key: TopologyAnchorKey.self, value: .trailing) { anchor in
-            ["mac-root": anchor]
-        }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(hardware.macModelLabel)
+        .accessibilityLabel(macRootAccessibilityLabel(externalCount: externalCount))
+    }
+
+    private func macRootAccessibilityLabel(externalCount: Int) -> String {
+        guard externalCount > 0 else { return hardware.macModelLabel }
+        if externalCount == 1 {
+            return tr("%@ и внешний монитор", hardware.macModelLabel)
+        }
+        return tr("%@ и внешние мониторы (%@)", hardware.macModelLabel, String(externalCount))
     }
 
     private func topologyCurves(anchors: [String: Anchor<CGPoint>], in geo: GeometryProxy) -> some View {
@@ -1480,6 +1570,74 @@ private struct MacDeviceSilhouette: View {
                 RoundedRectangle(cornerRadius: 1).fill(recessColor).frame(width: 3, height: 3.5)
                 RoundedRectangle(cornerRadius: 1).fill(recessColor).frame(width: 3, height: 3.5)
             }
+        }
+    }
+}
+
+/// Minimalist external display silhouette paired with Mac mini / MacBook in the desk scene.
+private struct ExternalMonitorSilhouette: View {
+    let screenSize: CGSize
+    let stemSize: CGSize
+    let footWidth: CGFloat
+    let isHighlighted: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var standGradient: LinearGradient {
+        if colorScheme == .dark {
+            return LinearGradient(
+                colors: [Color(white: 0.54), Color(white: 0.36)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+        return LinearGradient(
+            colors: [Color(white: 0.88), Color(white: 0.74)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    private var bezelStroke: Color {
+        if isHighlighted {
+            return Color.accentColor.opacity(0.75)
+        }
+        return colorScheme == .dark ? Color.white.opacity(0.24) : Color.black.opacity(0.24)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                    .fill(Color(white: colorScheme == .dark ? 0.14 : 0.12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                            .strokeBorder(bezelStroke, lineWidth: isHighlighted ? 1.25 : 0.9)
+                    )
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: colorScheme == .dark
+                                ? [Color(white: 0.28), Color(white: 0.19)]
+                                : [Color(red: 0.84, green: 0.89, blue: 0.96), Color(red: 0.71, green: 0.78, blue: 0.88)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .padding(2.2)
+            }
+            .frame(width: screenSize.width, height: screenSize.height)
+
+            Rectangle()
+                .fill(standGradient)
+                .frame(width: stemSize.width, height: stemSize.height)
+
+            Capsule()
+                .fill(standGradient)
+                .frame(width: footWidth, height: 2.2)
+                .overlay(
+                    Capsule()
+                        .stroke(colorScheme == .dark ? Color.white.opacity(0.18) : Color.black.opacity(0.18), lineWidth: 0.5)
+                )
         }
     }
 }

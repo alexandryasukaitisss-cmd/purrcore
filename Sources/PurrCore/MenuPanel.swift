@@ -111,7 +111,8 @@ struct MenuPanel: View {
     }
 
     private var header: some View {
-        HStack(spacing: 9) {
+        let petSlot = CatAsset.slotSize(for: model.petAnimation, height: 26)
+        return HStack(spacing: 9) {
             AnimatedPetView(
                 cpuPercent: model.snapshot.cpuPercent,
                 animationEnabled: animationEnabled,
@@ -119,7 +120,7 @@ struct MenuPanel: View {
                 reduceMotion: reduceMotion,
                 customFrames: model.petAnimation
             )
-            .frame(width: 52, height: 26)
+            .frame(width: min(petSlot.width, 60), height: petSlot.height)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("PurrCore")

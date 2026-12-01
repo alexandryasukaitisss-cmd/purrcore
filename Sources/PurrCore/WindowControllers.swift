@@ -153,14 +153,14 @@ final class PetStudioWindowController: NSObject, NSWindowDelegate {
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 780, height: 580),
+            contentRect: NSRect(x: 0, y: 0, width: 780, height: 624),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.title = tr("Студия питомца")
         window.isRestorable = false
-        window.minSize = NSSize(width: 740, height: 540)
+        window.minSize = NSSize(width: 740, height: 560)
         window.setFrameAutosaveName("PurrCorePetStudio")
         window.contentViewController = NSHostingController(
             rootView: PetStudioView(model: model, onClose: { [weak self] in

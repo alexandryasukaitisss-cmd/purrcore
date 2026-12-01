@@ -98,9 +98,119 @@ struct PetStudioView: View {
             dropCanvas
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+            if let processed, processed.allExtractedFrames.count >= 2, !processed.detectedSinglePhoto {
+                frameFilmstripCard(processed)
+            }
+
             aiPromptCard
         }
         .padding(14)
+    }
+
+    private func frameFilmstripCard(_ processed: PetProcessedSprite) -> some View {
+        let total = processed.allExtractedFrames.count
+        let activeCount = processed.frames.count
+        let displayOrder: [Int] = {
+            var order = processed.activeFrameIndices
+            for idx in 0..<total where !order.contains(idx) {
+                order.append(idx)
+            }
+            return order
+        }()
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(tr("Кадры · %@ из %@", String(activeCount), String(total)))
+                    .font(.system(size: 11, weight: .semibold))
+                    .monospacedDigit()
+
+                Text(tr("Нажми, чтобы выключить лишний кадр"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if processed.suggestsReordering && !options.autoOrderFrames {
+                    Button {
+                        options.autoOrderFrames = true
+                    } label: {
+                        Text(tr("Сгладить порядок (+%@%%)", String(processed.orderImprovementPercent)))
+                            .font(.caption2.weight(.medium))
+                    }
+                    .controlSize(.mini)
+                }
+
+                if !options.excludedFrameIndices.isEmpty {
+                    Button(tr("Включить все")) {
+                        options.excludedFrameIndices.removeAll()
+                    }
+                    .controlSize(.mini)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(displayOrder.enumerated()), id: \.element) { seqPos, originalIdx in
+                        let isExcluded = options.excludedFrameIndices.contains(originalIdx)
+                        let frameImg = processed.allExtractedFrames[originalIdx]
+                        Button {
+                            toggleFrameExclusion(originalIdx, totalCount: total)
+                        } label: {
+                            ZStack(alignment: .topLeading) {
+                                Image(nsImage: NSImage(cgImage: frameImg, size: .zero))
+                                    .resizable()
+                                    .interpolation(.high)
+                                    .aspectRatio(contentMode: .fit)
+                                    .padding(4)
+                                    .opacity(isExcluded ? 0.25 : 1.0)
+
+                                Text("\(seqPos + 1)")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(isExcluded ? .secondary : .primary)
+                                    .padding(.horizontal, 3.5)
+                                    .padding(.vertical, 1)
+                                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 3, style: .continuous))
+                                    .padding(3)
+                            }
+                            .frame(width: 62, height: 42)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.primary.opacity(isExcluded ? 0.02 : 0.05))
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(
+                                        isExcluded ? Color.primary.opacity(0.08) : Color.accentColor.opacity(0.35),
+                                        style: StrokeStyle(lineWidth: 1, dash: isExcluded ? [3, 2] : [])
+                                    )
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help(isExcluded ? tr("Включить кадр в цикл") : tr("Исключить кадр из цикла"))
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.85))
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        }
+    }
+
+    private func toggleFrameExclusion(_ index: Int, totalCount: Int) {
+        if options.excludedFrameIndices.contains(index) {
+            options.excludedFrameIndices.remove(index)
+        } else {
+            let remaining = totalCount - options.excludedFrameIndices.count
+            guard remaining > 1 else { return }
+            options.excludedFrameIndices.insert(index)
+        }
     }
 
     private var dropCanvas: some View {
@@ -252,12 +362,12 @@ struct PetStudioView: View {
 
     private var rightInspector: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 11) {
                 livePreviewSection
 
                 Divider()
 
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
                     Text(tr("НАРЕЗКА И ФОН"))
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
@@ -377,14 +487,38 @@ struct PetStudioView: View {
 
                 Divider()
 
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 6) {
                     Text(tr("СТАБИЛИЗАЦИЯ"))
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
 
-                    Toggle(tr("Выровнять по линии лап"), isOn: $options.alignFrames)
+                    Toggle(tr("Стабилизировать корпус"), isOn: $options.alignFrames)
                         .font(.callout)
                         .controlSize(.small)
+
+                    Toggle(tr("Выравнивать масштаб"), isOn: $options.equalizeScale)
+                        .font(.callout)
+                        .controlSize(.small)
+                        .disabled(!options.alignFrames)
+
+                    if !sourceWasAnimated {
+                        Toggle(isOn: $options.autoOrderFrames) {
+                            HStack(spacing: 5) {
+                                Text(tr("Плавный порядок кадров"))
+                                if let processed, processed.suggestsReordering {
+                                    Text("+\(processed.orderImprovementPercent)%")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .monospacedDigit()
+                                        .foregroundStyle(Color.accentColor)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                }
+                            }
+                        }
+                        .font(.callout)
+                        .controlSize(.small)
+                    }
 
                     Toggle(tr("Отразить вправо"), isOn: $options.flipHorizontally)
                         .font(.callout)
@@ -438,6 +572,7 @@ struct PetStudioView: View {
                         .aspectRatio(contentMode: .fit)
                         .frame(height: 64)
                 } else {
+                    let bigSlot = CatAsset.slotSize(for: previewFrames, height: 48)
                     AnimatedPetView(
                         cpuPercent: previewCPU,
                         animationEnabled: true,
@@ -445,7 +580,7 @@ struct PetStudioView: View {
                         reduceMotion: reduceMotion,
                         customFrames: previewFrames
                     )
-                    .frame(width: 96, height: 48)
+                    .frame(width: min(bigSlot.width, 136), height: bigSlot.height)
                 }
                 Spacer()
             }
@@ -497,7 +632,8 @@ struct PetStudioView: View {
     }
 
     private func menuBarPreviewChip(frames: [CGImage]?, dark: Bool) -> some View {
-        HStack(spacing: 4) {
+        let slot = CatAsset.slotSize(for: frames, height: 24)
+        return HStack(spacing: 4) {
             AnimatedPetView(
                 cpuPercent: previewCPU,
                 animationEnabled: true,
@@ -505,7 +641,7 @@ struct PetStudioView: View {
                 reduceMotion: reduceMotion,
                 customFrames: frames
             )
-            .frame(width: CatAsset.menuBarSize.width, height: CatAsset.menuBarSize.height)
+            .frame(width: slot.width, height: slot.height)
             Text("38%")
                 .font(Font(AppFonts.statusItemButton))
                 .monospacedDigit()
@@ -653,6 +789,8 @@ struct PetStudioView: View {
                 sourceImage = loaded.frames.first
                 sourceWasAnimated = loaded.isAnimated
                 sourceFileName = url.lastPathComponent
+                options.excludedFrameIndices = []
+                options.autoOrderFrames = false
                 reprocessCurrentSource()
             } catch {
                 guard !Task.isCancelled else { return }
@@ -676,6 +814,8 @@ struct PetStudioView: View {
                 sourceImage = loaded.frames.first
                 sourceWasAnimated = loaded.isAnimated
                 sourceFileName = label
+                options.excludedFrameIndices = []
+                options.autoOrderFrames = false
                 reprocessCurrentSource()
             } catch {
                 guard !Task.isCancelled else { return }

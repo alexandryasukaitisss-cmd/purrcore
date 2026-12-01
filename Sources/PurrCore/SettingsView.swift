@@ -409,6 +409,7 @@ private struct StatusItemPreview: View {
                 .font(.system(size: 13))
             Spacer()
             HStack(spacing: 4) {
+                let slot = CatAsset.slotSize(for: model.petAnimation, height: 24)
                 AnimatedPetView(
                     cpuPercent: model.snapshot.cpuPercent,
                     animationEnabled: animationEnabled,
@@ -416,7 +417,7 @@ private struct StatusItemPreview: View {
                     reduceMotion: reduceMotion,
                     customFrames: model.petAnimation
                 )
-                .frame(width: CatAsset.menuBarSize.width, height: CatAsset.menuBarSize.height)
+                .frame(width: slot.width, height: slot.height)
 
                 if !metricValue.isEmpty {
                     Text(metricValue)

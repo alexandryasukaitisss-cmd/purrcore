@@ -265,6 +265,171 @@ final class PetAnimationStoreTests: XCTestCase {
         XCTAssertEqual(processed.frames.count, 8)
     }
 
+    func testChromaticGreenBackgroundRemovesInteriorLegPocketWhileProtectingWhiteChestFur() throws {
+        // 2x1 sheet on pastel mint-green background (RGB 176, 226, 175):
+        // Each pet has an orange body, a white fur chest touching the outer mint edge,
+        // and an enclosed mint-green pocket trapped between its tucked legs.
+        let width = 320, height = 160
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(red: 176.0 / 255.0, green: 226.0 / 255.0, blue: 175.0 / 255.0, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        for col in 0..<2 {
+            let ox = col * 160
+            // Orange torso + legs forming a closed loop
+            ctx.setFillColor(CGColor(red: 0.88, green: 0.48, blue: 0.16, alpha: 1))
+            ctx.fill(CGRect(x: ox + 30, y: 30, width: 90, height: 85))
+            // White chest fur directly touching the outer mint background on the right side
+            ctx.setFillColor(CGColor(red: 228.0 / 255.0, green: 234.0 / 255.0, blue: 226.0 / 255.0, alpha: 1))
+            ctx.fill(CGRect(x: ox + 100, y: 55, width: 26, height: 42))
+            // Enclosed mint-green pocket trapped strictly inside the legs
+            ctx.setFillColor(CGColor(red: 176.0 / 255.0, green: 226.0 / 255.0, blue: 175.0 / 255.0, alpha: 1))
+            ctx.fill(CGRect(x: ox + 58, y: 42, width: 28, height: 22))
+        }
+
+        let img = try XCTUnwrap(ctx.makeImage())
+        let processed = try PetSpriteProcessor.process(
+            sourceFrames: [img],
+            isAnimated: false,
+            options: PetImportOptions(gridPreset: .custom, customColumns: 2, customRows: 1, alignFrames: true, trimOuterMargins: false)
+        )
+        XCTAssertEqual(processed.frames.count, 2)
+        XCTAssertTrue(processed.removedBackground)
+
+        let f0 = processed.frames[0]
+        // Sample inside the enclosed mint pocket (lower-middle of the cropped pet) -> must be transparent!
+        let pocketPx = try pixel(in: f0, normX: 0.44, normY: 0.72)
+        XCTAssertLessThan(pocketPx[3], 24, "Enclosed mint-green pocket between legs must be removed")
+
+        // Sample inside the white chest fur on the right edge -> must remain opaque!
+        let chestPx = try pixel(in: f0, normX: 0.86, normY: 0.48)
+        XCTAssertGreaterThan(chestPx[3], 220, "White chest fur next to pastel mint background must stay intact")
+    }
+
+    func testTorsoCoreStabilizationKeepsStretchedMidAirFrameLevelAndEqualizesScale() throws {
+        // Create 4 frames: 3 tall standing/trotting frames (body 80x70 + legs 25px down)
+        // plus 1 flat mid-air stretch frame (body 100x45, no downward legs) + 1 oversized (+28%) frame.
+        func makeFrame(torsoW: Int, torsoH: Int, legH: Int, torsoOffsetY: Int = 20) throws -> CGImage {
+            let w = 180, h = 140
+            let ctx = try XCTUnwrap(CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.setFillColor(CGColor(red: 0.85, green: 0.45, blue: 0.15, alpha: 1))
+            // CoreGraphics origin is bottom-left
+            let torsoY = torsoOffsetY + legH
+            ctx.fill(CGRect(x: (w - torsoW) / 2, y: torsoY, width: torsoW, height: torsoH))
+            if legH > 0 {
+                // Two thin legs extending downward
+                ctx.fill(CGRect(x: (w - torsoW) / 2 + 8, y: torsoOffsetY, width: 10, height: legH))
+                ctx.fill(CGRect(x: (w + torsoW) / 2 - 18, y: torsoOffsetY, width: 10, height: legH))
+            }
+            return try XCTUnwrap(ctx.makeImage())
+        }
+
+        let frames = try [
+            makeFrame(torsoW: 80, torsoH: 48, legH: 26),
+            makeFrame(torsoW: 100, torsoH: 40, legH: 0), // flat mid-air stretch!
+            makeFrame(torsoW: 94, torsoH: 58, legH: 28), // AI scale bloat
+            makeFrame(torsoW: 80, torsoH: 48, legH: 26)
+        ]
+
+        let processed = try PetSpriteProcessor.process(
+            sourceFrames: frames,
+            isAnimated: true,
+            options: PetImportOptions(backgroundMode: .none, alignFrames: true, equalizeScale: true)
+        )
+        XCTAssertEqual(processed.frames.count, 4)
+
+        // Frame 1 (flat stretch) must NOT be slammed to bottom y=0 — it should stay elevated near torso level!
+        let f0Bottom = try lowestOpaqueYTopDown(processed.frames[0])
+        let f1Bottom = try lowestOpaqueYTopDown(processed.frames[1])
+        XCTAssertLessThan(f1Bottom, f0Bottom - 8, "Mid-air stretched frame should lift off the floor instead of slamming torso downward")
+    }
+
+    func testCyclicOrderOptimizationUntanglesScrambledFramesAndExclusionWorks() throws {
+        // 6 frames where a vertical leg bar swings smoothly left-to-right across positions 0..5,
+        // then presented in scrambled order [0, 3, 1, 5, 2, 4].
+        func makeLegFrame(legX: Int) throws -> CGImage {
+            let w = 100, h = 80
+            let ctx = try XCTUnwrap(CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.setFillColor(CGColor(red: 0.2, green: 0.2, blue: 0.25, alpha: 1))
+            // Steady torso
+            ctx.fill(CGRect(x: 20, y: 36, width: 60, height: 28))
+            // Swinging leg in lower half
+            ctx.setFillColor(CGColor(red: 0.9, green: 0.5, blue: 0.1, alpha: 1))
+            ctx.fill(CGRect(x: legX, y: 8, width: 16, height: 32))
+            return try XCTUnwrap(ctx.makeImage())
+        }
+
+        let legPositions = [18, 30, 42, 54, 66, 78]
+        let scrambled = [0, 3, 1, 5, 2, 4]
+        let source = try scrambled.map { try makeLegFrame(legX: legPositions[$0]) }
+
+        let evaluated = try PetSpriteProcessor.process(
+            sourceFrames: source,
+            isAnimated: true,
+            options: PetImportOptions(backgroundMode: .none, alignFrames: true, autoOrderFrames: false)
+        )
+        XCTAssertTrue(evaluated.suggestsReordering, "Scrambled progression should trigger reorder suggestion")
+        XCTAssertGreaterThan(evaluated.orderImprovementPercent, 10)
+
+        let reordered = try PetSpriteProcessor.process(
+            sourceFrames: source,
+            isAnimated: true,
+            options: PetImportOptions(backgroundMode: .none, alignFrames: true, autoOrderFrames: true)
+        )
+        XCTAssertNotEqual(reordered.activeFrameIndices, [0, 1, 2, 3, 4, 5])
+
+        let withMuted = try PetSpriteProcessor.process(
+            sourceFrames: source,
+            isAnimated: true,
+            options: PetImportOptions(backgroundMode: .none, alignFrames: true, excludedFrameIndices: [2, 4])
+        )
+        XCTAssertEqual(withMuted.allExtractedFrames.count, 6)
+        XCTAssertEqual(withMuted.frames.count, 4)
+        XCTAssertEqual(withMuted.activeFrameIndices, [0, 1, 3, 5])
+    }
+
+    private func pixel(in image: CGImage, normX: Double, normY: Double) throws -> [UInt8] {
+        let w = image.width, h = image.height
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let data = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+        let x = min(max(Int((Double(w - 1) * normX).rounded()), 0), w - 1)
+        let y = min(max(Int((Double(h - 1) * normY).rounded()), 0), h - 1)
+        let off = (y * w + x) * 4
+        return [data[off], data[off + 1], data[off + 2], data[off + 3]]
+    }
+
+    private func lowestOpaqueYTopDown(_ image: CGImage) throws -> Int {
+        let w = image.width, h = image.height
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let data = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+        var maxY = 0
+        for y in 0..<h {
+            for x in 0..<w where data[(y * w + x) * 4 + 3] > 24 {
+                maxY = max(maxY, y)
+            }
+        }
+        return maxY
+    }
+
     private func fixture(width: Int, height: Int) throws -> URL {
         let context = try XCTUnwrap(CGContext(
             data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,

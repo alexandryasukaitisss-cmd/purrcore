@@ -10,6 +10,18 @@ enum CatAsset {
     static let menuBarSize = NSSize(width: 48, height: 24)
     static let statusSlotSize = NSSize(width: 48, height: 24)
 
+    /// Adapts the menu bar slot width smoothly to any imported pet's natural proportions
+    /// (from compact ~1.05:1 sitting/hopping pets up to sleek ~2.35:1 runners),
+    /// while preserving the exact 48×24 (2:1) slot for the built-in tuxedo cat.
+    static func slotSize(for frames: [CGImage]?, height: CGFloat = 24) -> NSSize {
+        guard let first = frames?.first, first.width > 0, first.height > 0 else {
+            return NSSize(width: (height * 2.0).rounded(), height: height)
+        }
+        let rawAspect = CGFloat(first.width) / CGFloat(first.height)
+        let clampedAspect = min(max(rawAspect, 1.05), 2.35)
+        return NSSize(width: (height * clampedAspect).rounded(), height: height)
+    }
+
     static let frames: [NSImage] = (0..<CatAnimationConfig.frameCount).map { frame in
         let image: NSImage
         if
@@ -389,7 +401,7 @@ final class PurrCoreAppDelegate: NSObject, NSApplicationDelegate {
 
         snapshot(
             PetStudioView(model: model, onClose: {}),
-            size: NSSize(width: 780, height: 580),
+            size: NSSize(width: 780, height: 624),
             to: "pet-studio.png"
         )
     }
@@ -653,9 +665,17 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         model.$petAnimation
             .sink { [weak self] frames in
                 guard let self else { return }
+                let resolved = frames ?? CatAsset.cgFrames
                 catLayer.removeAnimation(forKey: "catRun")
                 animationSpeed = nil
-                refreshAnimation(cpuPercent: model.snapshot.cpuPercent, frames: frames ?? CatAsset.cgFrames)
+                if let button = statusItem.button {
+                    let slot = CatAsset.slotSize(for: resolved)
+                    if button.image?.size != slot {
+                        button.image = NSImage(size: slot)
+                    }
+                    layoutCatLayer(in: button, frames: resolved)
+                }
+                refreshAnimation(cpuPercent: model.snapshot.cpuPercent, frames: resolved)
             }
             .store(in: &subscriptions)
 
@@ -1038,21 +1058,23 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         catLayer.beginTime = 0
     }
 
-    private func layoutCatLayer(in button: NSStatusBarButton) {
+    private func layoutCatLayer(in button: NSStatusBarButton, frames: [CGImage]? = nil) {
+        let resolvedFrames = frames ?? model.petAnimation ?? CatAsset.cgFrames
+        let height = button.bounds.height > 0 ? button.bounds.height : CatAsset.menuBarSize.height
+        let slot = CatAsset.slotSize(for: resolvedFrames, height: height)
         let fallback = NSRect(
             x: 4,
             y: 0,
-            width: CatAsset.statusSlotSize.width,
-            height: CatAsset.statusSlotSize.height
+            width: slot.width,
+            height: slot.height
         )
         let imageRect = button.bounds.width > 0
             ? (button.cell?.imageRect(forBounds: button.bounds) ?? fallback)
             : fallback
-        let height = button.bounds.height > 0 ? button.bounds.height : CatAsset.menuBarSize.height
         let frame = NSRect(
             x: imageRect.width > 0 ? imageRect.minX : fallback.minX,
             y: 0,
-            width: height * CatAsset.menuBarSize.width / CatAsset.menuBarSize.height,
+            width: slot.width,
             height: height
         )
         let scale = button.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2

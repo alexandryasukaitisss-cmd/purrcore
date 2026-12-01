@@ -56,6 +56,9 @@ public struct PetImportOptions: Equatable, Sendable {
     public var backgroundTolerance: Double
     public var cellInsetFraction: Double
     public var alignFrames: Bool
+    public var equalizeScale: Bool
+    public var autoOrderFrames: Bool
+    public var excludedFrameIndices: Set<Int>
     public var flipHorizontally: Bool
     public var skipEmptyTrailingFrames: Bool
     public var trimOuterMargins: Bool
@@ -68,6 +71,9 @@ public struct PetImportOptions: Equatable, Sendable {
         backgroundTolerance: Double = 0.16,
         cellInsetFraction: Double = 0.0,
         alignFrames: Bool = true,
+        equalizeScale: Bool = true,
+        autoOrderFrames: Bool = false,
+        excludedFrameIndices: Set<Int> = [],
         flipHorizontally: Bool = false,
         skipEmptyTrailingFrames: Bool = true,
         trimOuterMargins: Bool = true
@@ -79,6 +85,9 @@ public struct PetImportOptions: Equatable, Sendable {
         self.backgroundTolerance = min(max(backgroundTolerance, 0.03), 0.45)
         self.cellInsetFraction = min(max(cellInsetFraction, 0.0), 0.22)
         self.alignFrames = alignFrames
+        self.equalizeScale = equalizeScale
+        self.autoOrderFrames = autoOrderFrames
+        self.excludedFrameIndices = excludedFrameIndices
         self.flipHorizontally = flipHorizontally
         self.skipEmptyTrailingFrames = skipEmptyTrailingFrames
         self.trimOuterMargins = trimOuterMargins
@@ -87,6 +96,8 @@ public struct PetImportOptions: Equatable, Sendable {
 
 public struct PetProcessedSprite: @unchecked Sendable {
     public let frames: [CGImage]
+    public let allExtractedFrames: [CGImage]
+    public let activeFrameIndices: [Int]
     public let stripImage: CGImage
     public let columns: Int
     public let rows: Int
@@ -95,6 +106,8 @@ public struct PetProcessedSprite: @unchecked Sendable {
     public let detectedSinglePhoto: Bool
     public let backgroundGuardTriggered: Bool
     public let removedOverlayImage: CGImage?
+    public let suggestsReordering: Bool
+    public let orderImprovementPercent: Int
 }
 
 public enum PetSpriteProcessor {
@@ -199,7 +212,13 @@ public enum PetSpriteProcessor {
             if index == 0, result.removed {
                 removedOverlayImage = makeRemovedOverlay(original: cell, cleaned: result.image)
             }
-            let oriented = options.flipHorizontally ? (flipImageHorizontally(result.image) ?? result.image) : result.image
+            let debrided: CGImage
+            if !isAnimated && usedCols * usedRows > 1 && result.removed {
+                debrided = removeEdgeDebris(from: result.image)
+            } else {
+                debrided = result.image
+            }
+            let oriented = options.flipHorizontally ? (flipImageHorizontally(debrided) ?? debrided) : debrided
             cleanedCells.append(oriented)
         }
 
@@ -222,18 +241,39 @@ public enum PetSpriteProcessor {
             options.gridPreset == .singlePhotoAnimated ||
             (options.gridPreset == .auto && detectedSinglePhoto)
 
-        let normalizedFrames: [CGImage]
+        let allNormalizedFrames: [CGImage]
         if shouldSynthesizeBounce, let single = filteredPairs.first {
-            normalizedFrames = try synthesizeGentleBounceFrames(from: single.0, bounds: single.1)
+            allNormalizedFrames = try synthesizeGentleBounceFrames(from: single.0, bounds: single.1)
         } else if options.alignFrames {
-            normalizedFrames = try normalizeAlignedFrames(filteredPairs)
+            allNormalizedFrames = try normalizeAlignedFrames(filteredPairs, equalizeScale: options.equalizeScale)
         } else {
-            normalizedFrames = try normalizeSharedCropFrames(filteredPairs)
+            allNormalizedFrames = try normalizeSharedCropFrames(filteredPairs)
         }
 
-        let strip = try composeHorizontalStrip(from: normalizedFrames)
+        // Apply optional user exclusions from the Pet Studio filmstrip (always keeping at least 1 frame).
+        var keptIndices = Array(0..<allNormalizedFrames.count).filter { !options.excludedFrameIndices.contains($0) }
+        if keptIndices.isEmpty {
+            keptIndices = Array(0..<allNormalizedFrames.count)
+        }
+        let keptFrames = keptIndices.map { allNormalizedFrames[$0] }
+
+        // Evaluate cyclic pose smoothness and optionally reorder scrambled AI frames.
+        let orderEval = evaluateCyclicOrder(for: keptFrames)
+        let finalIndices: [Int]
+        let finalFrames: [CGImage]
+        if options.autoOrderFrames && keptFrames.count >= 4 {
+            finalIndices = orderEval.optimalOrder.map { keptIndices[$0] }
+            finalFrames = orderEval.optimalOrder.map { keptFrames[$0] }
+        } else {
+            finalIndices = keptIndices
+            finalFrames = keptFrames
+        }
+
+        let strip = try composeHorizontalStrip(from: finalFrames)
         return PetProcessedSprite(
-            frames: normalizedFrames,
+            frames: finalFrames,
+            allExtractedFrames: allNormalizedFrames,
+            activeFrameIndices: finalIndices,
             stripImage: strip,
             columns: usedCols,
             rows: usedRows,
@@ -241,7 +281,9 @@ public enum PetSpriteProcessor {
             removedBackground: didRemoveBackground,
             detectedSinglePhoto: detectedSinglePhoto,
             backgroundGuardTriggered: backgroundGuardTriggered,
-            removedOverlayImage: removedOverlayImage
+            removedOverlayImage: removedOverlayImage,
+            suggestsReordering: !shouldSynthesizeBounce && orderEval.suggestsReordering,
+            orderImprovementPercent: orderEval.improvementPercent
         )
     }
 
@@ -338,16 +380,79 @@ public enum PetSpriteProcessor {
         insetFraction: Double
     ) throws -> [CGImage] {
         guard columns >= 1, rows >= 1 else { throw PetAnimationError.invalidImage }
+
+        // Compute adaptive valley seams within ±8% of nominal dividers so overhanging tails/paws
+        // in slightly uneven AI sprite sheets aren't chopped across cell borders.
+        var xBounds = (0...columns).map { $0 * image.width / columns }
+        var yBounds = (0...rows).map { $0 * image.height / rows }
+
+        if columns * rows > 1, let mask = foregroundMaskGrid(for: image, maxSide: 480) {
+            let mw = mask.width
+            let mh = mask.height
+            let scaleX = Double(image.width) / Double(mw)
+            let scaleY = Double(image.height) / Double(mh)
+
+            if columns > 1 {
+                let searchHalf = max(2, Int((Double(mw) / Double(columns) * 0.08).rounded()))
+                for c in 1..<columns {
+                    let nomM = c * mw / columns
+                    let nomDensity = columnForegroundDensity(mask: mask, x: nomM)
+                    var bestX = nomM
+                    var bestDensity = nomDensity
+                    let lo = max(1, nomM - searchHalf)
+                    let hi = min(mw - 2, nomM + searchHalf)
+                    for mx in lo...hi {
+                        let d = columnForegroundDensity(mask: mask, x: mx)
+                        if d + 0.005 < bestDensity || (abs(d - bestDensity) <= 0.005 && abs(mx - nomM) < abs(bestX - nomM)) {
+                            bestDensity = d
+                            bestX = mx
+                        }
+                    }
+                    if bestDensity < nomDensity && bestDensity < 0.12 {
+                        let candidatePx = Int((Double(bestX) * scaleX).rounded())
+                        if candidatePx > xBounds[c - 1] + 8 && candidatePx < xBounds[c + 1] - 8 {
+                            xBounds[c] = candidatePx
+                        }
+                    }
+                }
+            }
+
+            if rows > 1 {
+                let searchHalf = max(2, Int((Double(mh) / Double(rows) * 0.08).rounded()))
+                for r in 1..<rows {
+                    let nomM = r * mh / rows
+                    let nomDensity = rowForegroundDensity(mask: mask, y: nomM)
+                    var bestY = nomM
+                    var bestDensity = nomDensity
+                    let lo = max(1, nomM - searchHalf)
+                    let hi = min(mh - 2, nomM + searchHalf)
+                    for my in lo...hi {
+                        let d = rowForegroundDensity(mask: mask, y: my)
+                        if d + 0.005 < bestDensity || (abs(d - bestDensity) <= 0.005 && abs(my - nomM) < abs(bestY - nomM)) {
+                            bestDensity = d
+                            bestY = my
+                        }
+                    }
+                    if bestDensity < nomDensity && bestDensity < 0.12 {
+                        let candidatePx = Int((Double(bestY) * scaleY).rounded())
+                        if candidatePx > yBounds[r - 1] + 8 && candidatePx < yBounds[r + 1] - 8 {
+                            yBounds[r] = candidatePx
+                        }
+                    }
+                }
+            }
+        }
+
         var result: [CGImage] = []
         result.reserveCapacity(columns * rows)
         for row in 0..<rows {
-            let y0 = row * image.height / rows
-            let y1 = (row + 1) * image.height / rows
+            let y0 = yBounds[row]
+            let y1 = yBounds[row + 1]
             let cellH = y1 - y0
             let insetY = Int((Double(cellH) * insetFraction).rounded())
             for col in 0..<columns {
-                let x0 = col * image.width / columns
-                let x1 = (col + 1) * image.width / columns
+                let x0 = xBounds[col]
+                let x1 = xBounds[col + 1]
                 let cellW = x1 - x0
                 let insetX = Int((Double(cellW) * insetFraction).rounded())
 
@@ -365,6 +470,25 @@ public enum PetSpriteProcessor {
             }
         }
         return result
+    }
+
+    private static func columnForegroundDensity(mask: ForegroundMask, x: Int) -> Double {
+        let clampedX = min(max(x, 0), mask.width - 1)
+        var count = 0
+        for y in 0..<mask.height {
+            count += Int(mask.data[y * mask.width + clampedX])
+        }
+        return Double(count) / Double(max(mask.height, 1))
+    }
+
+    private static func rowForegroundDensity(mask: ForegroundMask, y: Int) -> Double {
+        let clampedY = min(max(y, 0), mask.height - 1)
+        let rowBase = clampedY * mask.width
+        var count = 0
+        for x in 0..<mask.width {
+            count += Int(mask.data[rowBase + x])
+        }
+        return Double(count) / Double(max(mask.width, 1))
     }
 
     private struct RGBPixel: Equatable {
@@ -432,7 +556,8 @@ public enum PetSpriteProcessor {
     }
 
     /// Removes solid OR 2-color fake-checkerboard backgrounds starting strictly from cell borders,
-    /// so white fur or light markings inside the pet silhouette are preserved.
+    /// protects white/neutral fur next to chromatic pastel backgrounds (e.g. mint green), removes enclosed
+    /// chromatic background pockets trapped between tucked legs, and de-spills colored edge halos.
     private static func applyBorderFloodFill(to image: CGImage, tolerance: Double) -> BackgroundRemovalResult {
         guard let (initialPixels, width, height) = readRGBA(image), width >= 2, height >= 2 else {
             return BackgroundRemovalResult(image: image, removed: false, guardTriggered: false)
@@ -440,19 +565,84 @@ public enum PetSpriteProcessor {
         var pixels = initialPixels
 
         let palette = dominantBorderPalette(pixels: pixels, width: width, height: height)
-        guard !palette.isEmpty else {
+        guard let primaryBG = palette.first else {
             return BackgroundRemovalResult(image: image, removed: false, guardTriggered: false)
         }
 
+        struct PaletteMetric {
+            let color: RGBPixel
+            let chroma: Int
+            let isChromatic: Bool
+            let cr: Double
+            let cg: Double
+            let cb: Double
+            let norm: Double
+        }
+
+        let metrics: [PaletteMetric] = palette.map { bg in
+            let maxCh = max(bg.r, max(bg.g, bg.b))
+            let minCh = min(bg.r, min(bg.g, bg.b))
+            let chroma = maxCh - minCh
+            let sat = Double(chroma) / Double(max(maxCh, 1))
+            let mean = Double(bg.r + bg.g + bg.b) / 3.0
+            let cr = Double(bg.r) - mean
+            let cg = Double(bg.g) - mean
+            let cb = Double(bg.b) - mean
+            let norm = sqrt(cr * cr + cg * cg + cb * cb)
+            return PaletteMetric(
+                color: bg,
+                chroma: chroma,
+                isChromatic: chroma >= 26 && sat >= 0.13 && norm > 1e-3,
+                cr: cr,
+                cg: cg,
+                cb: cb,
+                norm: norm
+            )
+        }
+        let primaryMetric = metrics[0]
+
         let maxDist = tolerance * 441.67 // sqrt(255^2 * 3)
         let thresholdSq = Int((maxDist * maxDist).rounded())
-        let featherThresholdSq = Int(((maxDist * 1.45) * (maxDist * 1.45)).rounded())
+        let holeThresholdSq = Int((Double(thresholdSq) * 0.48).rounded())
+        let featherThresholdSq = Int(((maxDist * 1.50) * (maxDist * 1.50)).rounded())
 
-        func matches(_ r: Int, _ g: Int, _ b: Int, _ a: Int, limitSq: Int) -> Bool {
-            if a < 16 { return true }
+        func matchesChromaAligned(
+            r: Int, g: Int, b: Int,
+            metric: PaletteMetric,
+            limitSq: Int,
+            exactBypassSq: Int,
+            minChromaRatio: Double,
+            minCosSim: Double
+        ) -> Bool {
             let p = RGBPixel(r: r, g: g, b: b)
-            for bg in palette {
-                if p.distanceSq(to: bg) <= limitSq { return true }
+            let d2 = p.distanceSq(to: metric.color)
+            guard d2 <= limitSq else { return false }
+            if !metric.isChromatic || d2 <= exactBypassSq { return true }
+            let pChroma = max(r, max(g, b)) - min(r, min(g, b))
+            guard Double(pChroma) >= Double(metric.chroma) * minChromaRatio else { return false }
+            let mean = Double(r + g + b) / 3.0
+            let cr = Double(r) - mean
+            let cg = Double(g) - mean
+            let cb = Double(b) - mean
+            let pNorm = sqrt(cr * cr + cg * cg + cb * cb)
+            guard pNorm > 1e-3 else { return false }
+            let cosSim = (cr * metric.cr + cg * metric.cg + cb * metric.cb) / (pNorm * metric.norm)
+            return cosSim >= minCosSim
+        }
+
+        func matchesBorder(_ r: Int, _ g: Int, _ b: Int, _ a: Int) -> Bool {
+            if a < 16 { return true }
+            for m in metrics {
+                if matchesChromaAligned(
+                    r: r, g: g, b: b,
+                    metric: m,
+                    limitSq: thresholdSq,
+                    exactBypassSq: 22 * 22,
+                    minChromaRatio: 0.42,
+                    minCosSim: 0.72
+                ) {
+                    return true
+                }
             }
             return false
         }
@@ -466,7 +656,7 @@ public enum PetSpriteProcessor {
             let pos = y * width + x
             guard visited[pos] == 0 else { return }
             let off = pos * 4
-            if matches(Int(pixels[off]), Int(pixels[off + 1]), Int(pixels[off + 2]), Int(pixels[off + 3]), limitSq: thresholdSq) {
+            if matchesBorder(Int(pixels[off]), Int(pixels[off + 1]), Int(pixels[off + 2]), Int(pixels[off + 3])) {
                 visited[pos] = 1
                 removed[pos] = 1
                 queue.append(pos)
@@ -501,7 +691,64 @@ public enum PetSpriteProcessor {
             return BackgroundRemovalResult(image: image, removed: false, guardTriggered: true)
         }
 
-        // Clear background pixels and apply a gentle 1px anti-fringe feather on immediate border neighbors.
+        // Remove enclosed chromatic background pockets trapped between tucked paws/tails
+        // while strict chroma + hue alignment leaves neutral white fur and dark eyes untouched.
+        var totalRemoved = queue.count
+        if primaryMetric.isChromatic {
+            let minHolePixels = max(8, Int(Double(width * height) * 0.0003))
+            let maxTotalAllowed = Int(Double(width * height) * 0.90)
+            var holeVisited = visited
+            var component: [Int] = []
+            for start in 0..<(width * height) where holeVisited[start] == 0 {
+                let off = start * 4
+                guard pixels[off + 3] >= 16,
+                      matchesChromaAligned(
+                        r: Int(pixels[off]), g: Int(pixels[off + 1]), b: Int(pixels[off + 2]),
+                        metric: primaryMetric,
+                        limitSq: holeThresholdSq,
+                        exactBypassSq: 0,
+                        minChromaRatio: 0.52,
+                        minCosSim: 0.86
+                      )
+                else { continue }
+
+                component.removeAll(keepingCapacity: true)
+                component.append(start)
+                holeVisited[start] = 1
+                var cHead = 0
+                while cHead < component.count {
+                    let pos = component[cHead]
+                    cHead += 1
+                    let x = pos % width
+                    let y = pos / width
+                    let neighbors = [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
+                    for (nx, ny) in neighbors where nx >= 0 && nx < width && ny >= 0 && ny < height {
+                        let np = ny * width + nx
+                        guard holeVisited[np] == 0 else { continue }
+                        let noff = np * 4
+                        if pixels[noff + 3] >= 16 &&
+                            matchesChromaAligned(
+                                r: Int(pixels[noff]), g: Int(pixels[noff + 1]), b: Int(pixels[noff + 2]),
+                                metric: primaryMetric,
+                                limitSq: holeThresholdSq,
+                                exactBypassSq: 0,
+                                minChromaRatio: 0.52,
+                                minCosSim: 0.86
+                            )
+                        {
+                            holeVisited[np] = 1
+                            component.append(np)
+                        }
+                    }
+                }
+                if component.count >= minHolePixels && totalRemoved + component.count < maxTotalAllowed {
+                    for p in component { removed[p] = 1 }
+                    totalRemoved += component.count
+                }
+            }
+        }
+
+        // Clear background pixels.
         for pos in 0..<(width * height) {
             let off = pos * 4
             if removed[pos] == 1 {
@@ -511,6 +758,12 @@ public enum PetSpriteProcessor {
                 pixels[off + 3] = 0
             }
         }
+
+        // Apply 1px anti-fringe feather + background color de-spill (with proper alpha premultiplication)
+        // so edges stay clean on both Light and Dark macOS menu bars.
+        let greenDominantBG = primaryMetric.isChromatic && primaryBG.g > primaryBG.r + 18 && primaryBG.g > primaryBG.b + 18
+        let blueDominantBG = primaryMetric.isChromatic && primaryBG.b > primaryBG.r + 18 && primaryBG.b > primaryBG.g + 18
+        let redDominantBG = primaryMetric.isChromatic && primaryBG.r > primaryBG.g + 18 && primaryBG.r > primaryBG.b + 18
 
         for y in 0..<height {
             for x in 0..<width {
@@ -523,20 +776,113 @@ public enum PetSpriteProcessor {
                     (y + 1 < height && removed[pos + width] == 1)
                 guard touchesRemoved else { continue }
                 let off = pos * 4
-                let p = RGBPixel(r: Int(pixels[off]), g: Int(pixels[off + 1]), b: Int(pixels[off + 2]))
-                let minDistSq = palette.map { p.distanceSq(to: $0) }.min() ?? Int.max
+                let origA = Double(pixels[off + 3])
+                guard origA > 0 else { continue }
+                let invOrigA = 255.0 / origA
+                var nr = min(255.0, Double(pixels[off]) * invOrigA)
+                var ng = min(255.0, Double(pixels[off + 1]) * invOrigA)
+                var nb = min(255.0, Double(pixels[off + 2]) * invOrigA)
+                var na = origA
+
+                let p = RGBPixel(r: Int(nr.rounded()), g: Int(ng.rounded()), b: Int(nb.rounded()))
+                let closest = palette.min(by: { p.distanceSq(to: $0) < p.distanceSq(to: $1) }) ?? primaryBG
+                let minDistSq = p.distanceSq(to: closest)
+
                 if minDistSq <= featherThresholdSq {
-                    let ratio = max(0, min(1, Double(minDistSq - thresholdSq) / Double(max(featherThresholdSq - thresholdSq, 1))))
-                    let newAlpha = UInt8((Double(pixels[off + 3]) * ratio * 0.7).rounded())
-                    pixels[off + 3] = newAlpha
+                    let baseSq = primaryMetric.isChromatic ? holeThresholdSq : thresholdSq
+                    let ratio = max(0.0, min(1.0, Double(minDistSq - baseSq) / Double(max(featherThresholdSq - baseSq, 1))))
+                    let newAlphaFrac = max(0.0, min(1.0, (origA / 255.0) * ratio * 0.72))
+                    if newAlphaFrac > 0.18 {
+                        let inv = 1.0 / newAlphaFrac
+                        let ur = min(255.0, max(0.0, (nr - (1.0 - newAlphaFrac) * Double(closest.r)) * inv))
+                        let ug = min(255.0, max(0.0, (ng - (1.0 - newAlphaFrac) * Double(closest.g)) * inv))
+                        let ub = min(255.0, max(0.0, (nb - (1.0 - newAlphaFrac) * Double(closest.b)) * inv))
+                        nr = nr * 0.35 + ur * 0.65
+                        ng = ng * 0.35 + ug * 0.65
+                        nb = nb * 0.35 + ub * 0.65
+                    }
+                    na = newAlphaFrac * 255.0
                 }
+
+                if greenDominantBG && ng > max(nr, nb) {
+                    ng = max(nr, nb)
+                } else if blueDominantBG && nb > max(nr, ng) {
+                    nb = max(nr, ng)
+                } else if redDominantBG && nr > max(ng, nb) {
+                    nr = max(ng, nb)
+                }
+
+                let af = na / 255.0
+                pixels[off] = UInt8(min(255, max(0, (nr * af).rounded())))
+                pixels[off + 1] = UInt8(min(255, max(0, (ng * af).rounded())))
+                pixels[off + 2] = UInt8(min(255, max(0, (nb * af).rounded())))
+                pixels[off + 3] = UInt8(min(255, max(0, na.rounded())))
             }
         }
 
         guard let out = makeImage(fromRGBA: pixels, width: width, height: height) else {
             return BackgroundRemovalResult(image: image, removed: false, guardTriggered: false)
         }
-        return BackgroundRemovalResult(image: out, removed: !queue.isEmpty, guardTriggered: false)
+        return BackgroundRemovalResult(image: out, removed: totalRemoved > 0, guardTriggered: false)
+    }
+
+    /// Removes tiny disconnected border-touching slivers (< 4% of main silhouette area)
+    /// that occasionally leak across tight AI grid seams from adjacent cells.
+    private static func removeEdgeDebris(from image: CGImage) -> CGImage {
+        guard let (initialPixels, width, height) = readRGBA(image), width >= 8, height >= 8 else { return image }
+        var pixels = initialPixels
+        var labels = [Int32](repeating: -1, count: width * height)
+        var compPixels: [[Int]] = []
+        var compTouchesEdge: [Bool] = []
+        var queue: [Int] = []
+
+        for start in 0..<(width * height) where labels[start] == -1 && pixels[start * 4 + 3] > 16 {
+            let label = Int32(compPixels.count)
+            labels[start] = label
+            queue.removeAll(keepingCapacity: true)
+            queue.append(start)
+            var touchesEdge = false
+            var head = 0
+            while head < queue.count {
+                let pos = queue[head]
+                head += 1
+                let x = pos % width
+                let y = pos / width
+                if x <= 1 || x >= width - 2 || y <= 1 || y >= height - 2 {
+                    touchesEdge = true
+                }
+                let neighbors = [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
+                for (nx, ny) in neighbors where nx >= 0 && nx < width && ny >= 0 && ny < height {
+                    let np = ny * width + nx
+                    if labels[np] == -1 && pixels[np * 4 + 3] > 16 {
+                        labels[np] = label
+                        queue.append(np)
+                    }
+                }
+            }
+            compPixels.append(queue)
+            compTouchesEdge.append(touchesEdge)
+        }
+
+        guard compPixels.count >= 2, let largest = compPixels.map(\.count).max(), largest >= 16 else {
+            return image
+        }
+        let debrisLimit = max(4, Int(Double(largest) * 0.04))
+        var removedAny = false
+        for (idx, comp) in compPixels.enumerated() where compTouchesEdge[idx] && comp.count < debrisLimit {
+            removedAny = true
+            for pos in comp {
+                let off = pos * 4
+                pixels[off] = 0
+                pixels[off + 1] = 0
+                pixels[off + 2] = 0
+                pixels[off + 3] = 0
+            }
+        }
+        guard removedAny, let cleaned = makeImage(fromRGBA: pixels, width: width, height: height) else {
+            return image
+        }
+        return cleaned
     }
 
     /// Trims uneven or oversized uniform outer margins from an AI-generated sprite sheet before grid slicing,
@@ -769,17 +1115,112 @@ public enum PetSpriteProcessor {
         }
     }
 
-    /// Stabilizes each frame onto a shared canvas: bottom-aligned paw baseline + centered horizontally,
-    /// preserving the pet's exact relative scale across all frames.
-    private static func normalizeAlignedFrames(_ pairs: [(CGImage, CGRect)]) throws -> [CGImage] {
-        let maxW = max(1, Int(pairs.map(\.1.width).max()?.rounded(.up) ?? 1))
-        let maxH = max(1, Int(pairs.map(\.1.height).max()?.rounded(.up) ?? 1))
-        let scale = min(1.0, Double(maxCellSide) / Double(max(maxW, maxH)))
-        let outW = max(1, Int((Double(maxW) * scale).rounded()))
-        let outH = max(1, Int((Double(maxH) * scale).rounded()))
+    private struct FrameCoreStats {
+        let cropBox: CGRect
+        let totalArea: Double
+        let coreCX: Double // relative to cropBox.minX
+        let coreCY: Double // top-down relative to cropBox.minY
+    }
 
-        return try pairs.map { frame, box in
-            guard let cropped = frame.cropping(to: box),
+    /// Stabilizes multi-frame pet animations across arbitrary animal proportions using:
+    /// 1) Integral-image density³ core centroid (locks onto solid torso + head, ignoring whipping tails/wings/paws),
+    /// 2) Damped square-root area scale equalization (tames AI size pulsing without crushing stretch/coil poses),
+    /// 3) 2D mean-torso template correlation refinement (removes residual frame-to-frame sway/head-bob),
+    /// 4) Tight shared canvas with ~3% breathing margin so no ears/paws clip in the 24pt menu bar.
+    private static func normalizeAlignedFrames(_ pairs: [(CGImage, CGRect)], equalizeScale: Bool) throws -> [CGImage] {
+        guard !pairs.isEmpty else { throw PetAnimationError.emptyFrames }
+
+        if pairs.count == 1, let single = pairs.first {
+            guard let cropped = single.0.cropping(to: single.1) else { throw PetAnimationError.invalidImage }
+            let scale = min(1.0, Double(maxCellSide) / Double(max(cropped.width, cropped.height)))
+            let outW = max(1, Int((Double(cropped.width) * scale).rounded()))
+            let outH = max(1, Int((Double(cropped.height) * scale).rounded()))
+            guard let ctx = CGContext(
+                data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: outW * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            ) else { throw PetAnimationError.invalidImage }
+            ctx.interpolationQuality = .high
+            ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+            guard let out = ctx.makeImage() else { throw PetAnimationError.invalidImage }
+            return [out]
+        }
+
+        // Pass 1: Density-weighted torso/head core analysis per frame.
+        let stats: [FrameCoreStats] = pairs.map { frame, box in
+            analyzeFrameCore(frame: frame, box: box)
+        }
+
+        let sortedAreas = stats.map(\.totalArea).sorted()
+        let midIdx = sortedAreas.count / 2
+        let medianArea: Double = sortedAreas.count.isMultiple(of: 2)
+            ? (sortedAreas[midIdx - 1] + sortedAreas[midIdx]) * 0.5
+            : sortedAreas[midIdx]
+        let medianSqrtArea = sqrt(max(medianArea, 1.0))
+
+        let perFrameScales: [Double] = stats.map { st in
+            guard equalizeScale, st.totalArea >= 16 else { return 1.0 }
+            let raw = medianSqrtArea / sqrt(st.totalArea)
+            let damped = 1.0 + 0.72 * (raw - 1.0)
+            return min(max(damped, 0.86), 1.16)
+        }
+
+        // Compute Pass-1 shared envelope around core centroid.
+        var minRelX = Double.infinity
+        var maxRelX = -Double.infinity
+        var minRelY = Double.infinity
+        var maxRelY = -Double.infinity
+        for i in 0..<stats.count {
+            let st = stats[i]
+            let s = perFrameScales[i]
+            minRelX = min(minRelX, -st.coreCX * s)
+            maxRelX = max(maxRelX, (Double(st.cropBox.width) - st.coreCX) * s)
+            minRelY = min(minRelY, -st.coreCY * s)
+            maxRelY = max(maxRelY, (Double(st.cropBox.height) - st.coreCY) * s)
+        }
+        let baseW = max(1.0, maxRelX - minRelX)
+        let baseH = max(1.0, maxRelY - minRelY)
+
+        // Pass 2: 2D mean-torso template correlation refinement on a fast 48x32 alpha grid.
+        let fineOffsets = refineOffsetsAgainstMeanTemplate(
+            pairs: pairs,
+            stats: stats,
+            scales: perFrameScales,
+            minRelX: minRelX,
+            minRelY: minRelY,
+            baseW: baseW,
+            baseH: baseH
+        )
+
+        // Recompute exact final envelope with fine shifts.
+        var finalMinX = Double.infinity
+        var finalMaxX = -Double.infinity
+        var finalMinY = Double.infinity
+        var finalMaxY = -Double.infinity
+        for i in 0..<stats.count {
+            let st = stats[i]
+            let s = perFrameScales[i]
+            let off = fineOffsets[i]
+            finalMinX = min(finalMinX, -st.coreCX * s + off.dx)
+            finalMaxX = max(finalMaxX, (Double(st.cropBox.width) - st.coreCX) * s + off.dx)
+            finalMinY = min(finalMinY, -st.coreCY * s + off.dy)
+            finalMaxY = max(finalMaxY, (Double(st.cropBox.height) - st.coreCY) * s + off.dy)
+        }
+
+        let envW = max(1.0, finalMaxX - finalMinX)
+        let envH = max(1.0, finalMaxY - finalMinY)
+        let padRaw = max(1.5, max(envW, envH) * 0.025)
+        let canvasRawW = envW + padRaw * 2.0
+        let canvasRawH = envH + padRaw * 2.0
+        let globalScale = min(1.0, Double(maxCellSide) / max(canvasRawW, canvasRawH))
+        let outW = max(1, Int((canvasRawW * globalScale).rounded()))
+        let outH = max(1, Int((canvasRawH * globalScale).rounded()))
+
+        return try pairs.enumerated().map { idx, pair in
+            let st = stats[idx]
+            let s = perFrameScales[idx] * globalScale
+            let off = fineOffsets[idx]
+            guard let cropped = pair.0.cropping(to: st.cropBox),
                   let context = CGContext(
                     data: nil,
                     width: outW,
@@ -791,14 +1232,371 @@ public enum PetSpriteProcessor {
                   )
             else { throw PetAnimationError.invalidImage }
             context.interpolationQuality = .high
-            let drawW = CGFloat(cropped.width) * CGFloat(scale)
-            let drawH = CGFloat(cropped.height) * CGFloat(scale)
-            // CoreGraphics origin is bottom-left: y = 0 anchors paws cleanly to the floor line.
-            let drawX = (CGFloat(outW) - drawW) / 2
-            context.draw(cropped, in: CGRect(x: drawX, y: 0, width: drawW, height: drawH))
+            let drawW = Double(cropped.width) * s
+            let drawH = Double(cropped.height) * s
+            let drawX = (padRaw - finalMinX + off.dx) * globalScale - st.coreCX * s
+            let topY = (padRaw - finalMinY + off.dy) * globalScale - st.coreCY * s
+            // CoreGraphics origin is bottom-left: convert top-down topY into bottom-up drawY.
+            let drawY = Double(outH) - topY - drawH
+            context.draw(cropped, in: CGRect(x: drawX, y: drawY, width: drawW, height: drawH))
             guard let out = context.makeImage() else { throw PetAnimationError.invalidImage }
             return out
         }
+    }
+
+    private static func analyzeFrameCore(frame: CGImage, box: CGRect) -> FrameCoreStats {
+        let bw = max(1, Int(box.width.rounded()))
+        let bh = max(1, Int(box.height.rounded()))
+        guard let (pixels, width, height) = readRGBA(frame) else {
+            return FrameCoreStats(cropBox: box, totalArea: Double(bw * bh), coreCX: Double(bw) * 0.5, coreCY: Double(bh) * 0.5)
+        }
+        let minX = min(max(Int(box.minX.rounded(.down)), 0), max(width - 1, 0))
+        let minY = min(max(Int(box.minY.rounded(.down)), 0), max(height - 1, 0))
+        let safeW = min(bw, width - minX)
+        let safeH = min(bh, height - minY)
+        guard safeW >= 1, safeH >= 1 else {
+            return FrameCoreStats(cropBox: box, totalArea: 1, coreCX: 0.5, coreCY: 0.5)
+        }
+
+        // Summed-area table of opaque foreground pixels inside the cropped bounding box.
+        let stride = safeW + 1
+        var sat = [Int](repeating: 0, count: stride * (safeH + 1))
+        var totalArea = 0.0
+        for y in 0..<safeH {
+            var rowSum = 0
+            let srcRowBase = (minY + y) * width
+            let dstRow = (y + 1) * stride
+            let prevRow = y * stride
+            for x in 0..<safeW {
+                let a = pixels[(srcRowBase + minX + x) * 4 + 3] > 20 ? 1 : 0
+                rowSum += a
+                if a == 1 { totalArea += 1.0 }
+                sat[dstRow + x + 1] = sat[prevRow + x + 1] + rowSum
+            }
+        }
+
+        // Local density radius ~8% of body span isolates dense torso+head from thin tails/paws/wings.
+        let radius = min(max(Int((Double(max(safeW, safeH)) * 0.08).rounded()), 3), 24)
+        var sumWX = 0.0
+        var sumWY = 0.0
+        var sumW = 0.0
+        for y in 0..<safeH {
+            let y0 = max(0, y - radius)
+            let y1 = min(safeH, y + radius + 1)
+            let srcRowBase = (minY + y) * width
+            for x in 0..<safeW {
+                guard pixels[(srcRowBase + minX + x) * 4 + 3] > 20 else { continue }
+                let x0 = max(0, x - radius)
+                let x1 = min(safeW, x + radius + 1)
+                let boxCount = sat[y1 * stride + x1] - sat[y0 * stride + x1] - sat[y1 * stride + x0] + sat[y0 * stride + x0]
+                let boxArea = Double((x1 - x0) * (y1 - y0))
+                let density = Double(boxCount) / max(boxArea, 1.0)
+                let weight = density * density * density
+                sumWX += Double(x) * weight
+                sumWY += Double(y) * weight
+                sumW += weight
+            }
+        }
+
+        let cx = sumW > 0 ? sumWX / sumW : Double(safeW) * 0.5
+        let cy = sumW > 0 ? sumWY / sumW : Double(safeH) * 0.5
+        return FrameCoreStats(
+            cropBox: CGRect(x: minX, y: minY, width: safeW, height: safeH),
+            totalArea: max(totalArea, 1.0),
+            coreCX: cx,
+            coreCY: cy
+        )
+    }
+
+    private static func refineOffsetsAgainstMeanTemplate(
+        pairs: [(CGImage, CGRect)],
+        stats: [FrameCoreStats],
+        scales: [Double],
+        minRelX: Double,
+        minRelY: Double,
+        baseW: Double,
+        baseH: Double
+    ) -> [(dx: Double, dy: Double)] {
+        let fw = 48
+        let fh = 32
+        let sx = Double(fw) / max(baseW, 1.0)
+        let sy = Double(fh) / max(baseH, 1.0)
+
+        var masks: [[Double]] = []
+        masks.reserveCapacity(pairs.count)
+        for i in 0..<pairs.count {
+            let st = stats[i]
+            let s = scales[i]
+            guard let crop = pairs[i].0.cropping(to: st.cropBox) else {
+                return Array(repeating: (0, 0), count: pairs.count)
+            }
+            var buf = [UInt8](repeating: 0, count: fw * fh * 4)
+            let drawn = buf.withUnsafeMutableBytes { raw -> Bool in
+                guard let base = raw.baseAddress,
+                      let ctx = CGContext(
+                        data: base, width: fw, height: fh, bitsPerComponent: 8, bytesPerRow: fw * 4,
+                        space: CGColorSpaceCreateDeviceRGB(),
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                      )
+                else { return false }
+                let dw = Double(st.cropBox.width) * s * sx
+                let dh = Double(st.cropBox.height) * s * sy
+                let dx = (-minRelX - st.coreCX * s) * sx
+                let topY = (-minRelY - st.coreCY * s) * sy
+                ctx.draw(crop, in: CGRect(x: dx, y: Double(fh) - topY - dh, width: dw, height: dh))
+                return true
+            }
+            guard drawn else { return Array(repeating: (0, 0), count: pairs.count) }
+            masks.append((0..<(fw * fh)).map { Double(buf[$0 * 4 + 3]) / 255.0 })
+        }
+
+        // Squared mean silhouette highlights the invariant torso+head core while blurring out moving limbs.
+        var meanTemplate = [Double](repeating: 0, count: fw * fh)
+        for m in masks {
+            for k in 0..<(fw * fh) { meanTemplate[k] += m[k] }
+        }
+        let invN = 1.0 / Double(max(masks.count, 1))
+        for k in 0..<(fw * fh) {
+            let v = meanTemplate[k] * invN
+            meanTemplate[k] = v * v
+        }
+
+        let pxPerGridX = baseW / Double(fw)
+        let pxPerGridY = baseH / Double(fh)
+        return masks.map { mask in
+            var bestScore = -Double.infinity
+            var bestDx = 0
+            var bestDy = 0
+            for dy in -4...4 {
+                for dx in -4...4 {
+                    var corr = 0.0
+                    for y in 0..<fh {
+                        let syIdx = y - dy
+                        guard syIdx >= 0 && syIdx < fh else { continue }
+                        let srcRow = syIdx * fw
+                        let tmplRow = y * fw
+                        for x in 0..<fw {
+                            let sxIdx = x - dx
+                            guard sxIdx >= 0 && sxIdx < fw else { continue }
+                            corr += mask[srcRow + sxIdx] * meanTemplate[tmplRow + x]
+                        }
+                    }
+                    // Gentle quadratic spring regularization prevents drift on symmetric/uniform poses.
+                    let score = corr - 0.65 * Double(dx * dx + dy * dy)
+                    if score > bestScore {
+                        bestScore = score
+                        bestDx = dx
+                        bestDy = dy
+                    }
+                }
+            }
+            return (Double(bestDx) * pxPerGridX, Double(bestDy) * pxPerGridY)
+        }
+    }
+
+    // MARK: - Cyclic Pose-Order Optimization
+
+    private struct CyclicOrderEvaluation {
+        let optimalOrder: [Int]
+        let suggestsReordering: Bool
+        let improvementPercent: Int
+    }
+
+    private static func evaluateCyclicOrder(for frames: [CGImage]) -> CyclicOrderEvaluation {
+        let n = frames.count
+        let identity = Array(0..<n)
+        guard n >= 4 else {
+            return CyclicOrderEvaluation(optimalOrder: identity, suggestsReordering: false, improvementPercent: 0)
+        }
+
+        let fw = 48
+        let fh = 32
+        let features: [(mask: [Float], luma: [Float])] = frames.map { frame in
+            var buf = [UInt8](repeating: 0, count: fw * fh * 4)
+            _ = buf.withUnsafeMutableBytes { raw -> Bool in
+                guard let base = raw.baseAddress,
+                      let ctx = CGContext(
+                        data: base, width: fw, height: fh, bitsPerComponent: 8, bytesPerRow: fw * 4,
+                        space: CGColorSpaceCreateDeviceRGB(),
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                      )
+                else { return false }
+                ctx.interpolationQuality = .medium
+                ctx.draw(frame, in: CGRect(x: 0, y: 0, width: fw, height: fh))
+                return true
+            }
+            var mask = [Float](repeating: 0, count: fw * fh)
+            var luma = [Float](repeating: 0, count: fw * fh)
+            for i in 0..<(fw * fh) {
+                let off = i * 4
+                mask[i] = Float(buf[off + 3]) / 255.0
+                luma[i] = (0.299 * Float(buf[off]) + 0.587 * Float(buf[off + 1]) + 0.114 * Float(buf[off + 2])) / 255.0
+            }
+            return (mask, luma)
+        }
+
+        var dist = [[Double]](repeating: [Double](repeating: 0, count: n), count: n)
+        for i in 0..<n {
+            for j in (i + 1)..<n {
+                var num = 0.0
+                var den = 0.0
+                let a = features[i]
+                let b = features[j]
+                for y in 0..<fh {
+                    // Weight lower half (legs/paws) 1.8x so stride progression dominates ordering.
+                    let wY: Double = y >= fh / 2 ? 1.8 : 1.0
+                    let rowBase = y * fw
+                    for x in 0..<fw {
+                        let k = rowBase + x
+                        let dm = abs(Double(a.mask[k] - b.mask[k]))
+                        let dl = abs(Double(a.luma[k] - b.luma[k]))
+                        num += wY * (dm * 0.72 + dl * 0.28)
+                        den += wY * max(Double(a.mask[k]), Double(b.mask[k]))
+                    }
+                }
+                let d = num / max(den, 1e-6)
+                dist[i][j] = d
+                dist[j][i] = d
+            }
+        }
+
+        func tourMetrics(_ order: [Int]) -> (cost: Double, maxJump: Double) {
+            var total = 0.0
+            var worst = 0.0
+            for i in 0..<order.count {
+                let d = dist[order[i]][order[(i + 1) % order.count]]
+                total += d
+                worst = max(worst, d)
+            }
+            return (total, worst)
+        }
+
+        let orig = tourMetrics(identity)
+        guard orig.cost > 1e-5 else {
+            return CyclicOrderEvaluation(optimalOrder: identity, suggestsReordering: false, improvementPercent: 0)
+        }
+
+        let rawTour: [Int] = n <= 12 ? solveHeldKarpCyclicTSP(dist) : solveTwoOptCyclicTSP(dist)
+
+        // Pick whichever cyclic direction agrees more closely with the sheet's original reading order,
+        // keeping frame 0 anchored at index 0.
+        let forwardTour = rawTour
+        let reverseTour = [rawTour[0]] + rawTour.dropFirst().reversed()
+        let chosenTour = forwardAgreementScore(forwardTour) >= forwardAgreementScore(reverseTour)
+            ? forwardTour
+            : reverseTour
+
+        let opt = tourMetrics(chosenTour)
+        let improvement = max(0.0, (orig.cost - opt.cost) / orig.cost)
+        let maxJumpDrop = orig.maxJump > 1e-5 ? max(0.0, (orig.maxJump - opt.maxJump) / orig.maxJump) : 0.0
+        let suggests = chosenTour != identity && (improvement >= 0.07 || (maxJumpDrop >= 0.10 && improvement >= 0.03))
+        return CyclicOrderEvaluation(
+            optimalOrder: chosenTour,
+            suggestsReordering: suggests,
+            improvementPercent: Int((improvement * 100.0).rounded())
+        )
+    }
+
+    private static func forwardAgreementScore(_ tour: [Int]) -> Int {
+        let n = tour.count
+        var score = 0
+        for i in 0..<n {
+            let delta = (tour[(i + 1) % n] - tour[i] + n) % n
+            if delta > 0 && delta <= n / 2 {
+                score += 1
+            } else if delta > n / 2 {
+                score -= 1
+            }
+        }
+        return score
+    }
+
+    /// Exact Held-Karp dynamic programming solver for minimum-cost cyclic tour (N <= 12, < 1 ms).
+    private static func solveHeldKarpCyclicTSP(_ dist: [[Double]]) -> [Int] {
+        let n = dist.count
+        let stateCount = 1 << n
+        let fullMask = stateCount - 1
+        var dp = [Double](repeating: .infinity, count: stateCount * n)
+        var parent = [Int8](repeating: -1, count: stateCount * n)
+        dp[1 * n + 0] = 0
+
+        for mask in 1...fullMask where (mask & 1) != 0 {
+            let base = mask * n
+            for u in 0..<n where (mask & (1 << u)) != 0 {
+                let cur = dp[base + u]
+                guard cur.isFinite else { continue }
+                for v in 1..<n where (mask & (1 << v)) == 0 {
+                    let nextMask = mask | (1 << v)
+                    let nextIdx = nextMask * n + v
+                    let cand = cur + dist[u][v]
+                    if cand < dp[nextIdx] {
+                        dp[nextIdx] = cand
+                        parent[nextIdx] = Int8(u)
+                    }
+                }
+            }
+        }
+
+        var bestCost = Double.infinity
+        var bestLast = 1
+        let fullBase = fullMask * n
+        for u in 1..<n {
+            let cost = dp[fullBase + u] + dist[u][0]
+            if cost < bestCost {
+                bestCost = cost
+                bestLast = u
+            }
+        }
+
+        var tour = [Int](repeating: 0, count: n)
+        var mask = fullMask
+        var curr = bestLast
+        for idx in stride(from: n - 1, through: 1, by: -1) {
+            tour[idx] = curr
+            let prev = Int(parent[mask * n + curr])
+            mask ^= (1 << curr)
+            curr = max(0, prev)
+        }
+        tour[0] = 0
+        return tour
+    }
+
+    /// Fast nearest-neighbor + 2-opt cyclic solver for larger sheets (13...16 frames).
+    private static func solveTwoOptCyclicTSP(_ dist: [[Double]]) -> [Int] {
+        let n = dist.count
+        var visited = [Bool](repeating: false, count: n)
+        var tour = [0]
+        visited[0] = true
+        while tour.count < n {
+            let last = tour[tour.count - 1]
+            var bestNext = -1
+            var bestDist = Double.infinity
+            for v in 0..<n where !visited[v] && dist[last][v] < bestDist {
+                bestDist = dist[last][v]
+                bestNext = v
+            }
+            guard bestNext >= 0 else { break }
+            visited[bestNext] = true
+            tour.append(bestNext)
+        }
+
+        var improved = true
+        var passes = 0
+        while improved && passes < 32 {
+            improved = false
+            passes += 1
+            for i in 1..<(n - 1) {
+                for j in (i + 1)..<n {
+                    let a = tour[i - 1], b = tour[i]
+                    let c = tour[j], d = tour[(j + 1) % n]
+                    if dist[a][c] + dist[b][d] + 1e-6 < dist[a][b] + dist[c][d] {
+                        tour[i...j].reverse()
+                        improved = true
+                    }
+                }
+            }
+        }
+        return tour
     }
 
     /// Preserves original relative placement inside each cell (shared union crop across all frames).

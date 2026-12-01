@@ -22,11 +22,24 @@ jobs:
             developer: /Applications/Xcode.app/Contents/Developer
           - os: macos-15-intel
             developer: /Applications/Xcode.app/Contents/Developer
-          - os: macos-26
-            developer: /Applications/Xcode.app/Contents/Developer
     runs-on: ${{ matrix.os }}
     env:
       DEVELOPER_DIR: ${{ matrix.developer }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Host and toolchain
+        run: |
+          sw_vers
+          uname -m
+          swift --version
+      - run: swift test
+      - run: PURRCORE_GIT_SHA="${{ github.sha }}" bash script/build_and_run.sh build
+      - run: codesign --verify --deep --strict dist/PurrCore.app
+
+  build-macos-26:
+    runs-on: macos-26
+    env:
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
     steps:
       - uses: actions/checkout@v6
       - name: Host and toolchain

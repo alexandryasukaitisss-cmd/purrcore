@@ -5,7 +5,7 @@ import SwiftUI
 struct MenuPanel: View {
     @ObservedObject var model: AppModel
     @ObservedObject var updater: AppUpdater
-    let onOpenDashboard: () -> Void
+    let onOpenDashboard: (DashboardSection, HardwareFocusArea?) -> Void
     let onOpenSSDHealth: () -> Void
     let onOpenSettings: () -> Void
     let onQuit: () -> Void
@@ -230,10 +230,80 @@ struct MenuPanel: View {
 
             telemetryLedgerStrip
 
+            diagnosticVerdictRow
+
             liveWarningBanner
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 13)
+    }
+
+    @ViewBuilder
+    private var diagnosticVerdictRow: some View {
+        if let verdict = model.diagnosticVerdict {
+            Button {
+                NSApp.activate(ignoringOtherApps: true)
+                switch verdict.destination {
+                case .memory:
+                    onOpenDashboard(.memory, nil)
+                case .cpu:
+                    onOpenDashboard(.cpu, nil)
+                case .hardwareDisplays:
+                    onOpenDashboard(.hardware, .displays)
+                case .hardwarePeripherals:
+                    onOpenDashboard(.hardware, .peripherals)
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(verdictColor(verdict.severity))
+                        .frame(width: 6, height: 6)
+                    Text(verdictText(verdict))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(verdictColor(verdict.severity).opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(verdictColor(verdict.severity).opacity(0.22), lineWidth: 1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func verdictColor(_ severity: DiagnosticVerdict.Severity) -> Color {
+        switch severity {
+        case .critical: .red
+        case .warning: .orange
+        case .info: .blue
+        }
+    }
+
+    private func verdictText(_ verdict: DiagnosticVerdict) -> String {
+        switch verdict.kind {
+        case let .highMemoryPressure(minutes, critical):
+            return critical
+                ? tr("Критическое давление памяти уже %@ мин", String(minutes))
+                : tr("Давление памяти высокое уже %@ мин", String(minutes))
+        case let .sustainedHighCPU(percent, minutes):
+            return tr("CPU %@ уже %@ мин", MetricFormat.percent(percent), String(minutes))
+        case let .displayHigherModeInMacOS(_, currentHz, offeredHz):
+            return tr("Выбрано %@ Гц · macOS предлагает %@ Гц", String(currentHz), String(offeredHz))
+        case let .displayEDIDExceedsMacOS(_, edidHz, offeredHz):
+            return tr("EDID до %@ Гц · macOS предлагает %@ Гц", String(edidHz), String(offeredHz))
+        case let .lowPeripheralBattery(deviceName, percent):
+            return tr("%@ · заряд %@%%", deviceName, String(percent))
+        }
     }
 
     private var telemetryLedgerStrip: some View {
@@ -466,12 +536,17 @@ struct MenuPanel: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 4) {
-            PopoverFooterButton(title: tr("История"), symbol: "chart.xyaxis.line") {
+        HStack(spacing: 2) {
+            PopoverFooterButton(title: tr("Панель"), symbol: "chart.xyaxis.line") {
                 NSApp.activate(ignoringOtherApps: true)
-                onOpenDashboard()
+                onOpenDashboard(.overview, nil)
             }
             .keyboardShortcut("h")
+
+            PopoverFooterButton(title: tr("Порты"), symbol: "cable.connector.horizontal") {
+                NSApp.activate(ignoringOtherApps: true)
+                onOpenDashboard(.hardware, nil)
+            }
 
             PopoverFooterButton(title: "SSD", symbol: "internaldrive") {
                 NSApp.activate(ignoringOtherApps: true)
@@ -484,11 +559,11 @@ struct MenuPanel: View {
             }
             .keyboardShortcut(",")
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
 
             PopoverFooterButton(title: tr("Выйти"), symbol: nil, action: onQuit)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .padding(.vertical, 7)
     }
 }

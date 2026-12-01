@@ -6,8 +6,10 @@ final class DashboardWindowController: NSObject, NSWindowDelegate {
     private var windowController: NSWindowController?
     private weak var activeModel: AppModel?
 
-    func show(model: AppModel) {
+    func show(model: AppModel, section: DashboardSection = .overview, hardwareFocus: HardwareFocusArea? = nil) {
         activeModel = model
+        model.requestedDashboardSection = section
+        model.requestedHardwareFocus = hardwareFocus
         model.setSurface(.dashboard, active: true)
         if let window = windowController?.window {
             NSApp.activate(ignoringOtherApps: true)
@@ -25,7 +27,7 @@ final class DashboardWindowController: NSObject, NSWindowDelegate {
         window.isRestorable = false
         window.minSize = NSSize(width: 880, height: 600)
         window.setFrameAutosaveName("PurrCoreDashboard")
-        window.contentViewController = NSHostingController(rootView: DashboardView(model: model))
+        window.contentViewController = NSHostingController(rootView: DashboardView(model: model, initialSection: section))
         window.delegate = self
         window.center()
 

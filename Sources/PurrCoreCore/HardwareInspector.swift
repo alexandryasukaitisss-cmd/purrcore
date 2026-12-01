@@ -1,0 +1,1528 @@
+import CoreGraphics
+import Foundation
+import IOKit
+import Security
+
+// MARK: - EDID Parser (Zero-Root, Checksum-Verified)
+
+public struct EDIDTiming: Equatable, Codable, Sendable {
+    public let width: Int
+    public let height: Int
+    public let refreshHz: Double
+    public let pixelClockMHz: Double
+    public let isInterlaced: Bool
+
+    public init(width: Int, height: Int, refreshHz: Double, pixelClockMHz: Double, isInterlaced: Bool = false) {
+        self.width = width
+        self.height = height
+        self.refreshHz = refreshHz
+        self.pixelClockMHz = pixelClockMHz
+        self.isInterlaced = isInterlaced
+    }
+}
+
+public struct ParsedEDID: Equatable, Codable, Sendable {
+    public let manufacturerID: String?
+    public let productName: String?
+    public let rangeMinHz: Int?
+    public let rangeMaxHz: Int?
+    public let timings: [EDIDTiming]
+    public let extensionBlockCount: Int
+
+    public init(
+        manufacturerID: String?,
+        productName: String?,
+        rangeMinHz: Int?,
+        rangeMaxHz: Int?,
+        timings: [EDIDTiming],
+        extensionBlockCount: Int
+    ) {
+        self.manufacturerID = manufacturerID
+        self.productName = productName
+        self.rangeMinHz = rangeMinHz
+        self.rangeMaxHz = rangeMaxHz
+        self.timings = timings
+        self.extensionBlockCount = extensionBlockCount
+    }
+
+    /// Highest declared timing refresh rate for a specific physical pixel resolution.
+    public func maxDeclaredHz(width: Int, height: Int) -> Double? {
+        timings
+            .filter { $0.width == width && $0.height == height && !$0.isInterlaced }
+            .map(\.refreshHz)
+            .max()
+    }
+
+    public var overallMaxDeclaredHz: Double? {
+        timings
+            .filter { !$0.isInterlaced }
+            .map(\.refreshHz)
+            .max()
+    }
+}
+
+public enum EDIDParser {
+    private static let baseHeader: [UInt8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]
+
+    public static func parse(_ data: Data) -> ParsedEDID? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 128 else { return nil }
+        guard Array(bytes[0..<8]) == baseHeader else { return nil }
+        guard verifyChecksum(bytes[0..<128]) else { return nil }
+
+        // Manufacturer PNP 3-letter ID (bytes 8..9, big-endian 5-bit ASCII offset by 64).
+        let mfgRaw = (UInt16(bytes[8]) << 8) | UInt16(bytes[9])
+        let c1 = Int((mfgRaw >> 10) & 0x1F)
+        let c2 = Int((mfgRaw >> 5) & 0x1F)
+        let c3 = Int(mfgRaw & 0x1F)
+        let manufacturerID: String? = (c1 >= 1 && c1 <= 26 && c2 >= 1 && c2 <= 26 && c3 >= 1 && c3 <= 26)
+            ? String([Character(UnicodeScalar(c1 + 64)!), Character(UnicodeScalar(c2 + 64)!), Character(UnicodeScalar(c3 + 64)!)])
+            : nil
+
+        var productName: String?
+        var rangeMinHz: Int?
+        var rangeMaxHz: Int?
+        var timings: [EDIDTiming] = []
+
+        // Parse 4 18-byte descriptor blocks in Base EDID (offsets 54, 72, 90, 108).
+        for slot in 0..<4 {
+            let offset = 54 + slot * 18
+            guard offset + 18 <= 128 else { break }
+            if bytes[offset] == 0 && bytes[offset + 1] == 0 {
+                let tag = bytes[offset + 3]
+                if tag == 0xFC {
+                    let rawName = bytes[(offset + 5)..<(offset + 18)]
+                    let cleaned = String(bytes: rawName, encoding: .ascii)?
+                        .components(separatedBy: CharacterSet.newlines).first?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let cleaned, !cleaned.isEmpty {
+                        productName = cleaned
+                    }
+                } else if tag == 0xFD {
+                    let minV = Int(bytes[offset + 5])
+                    let maxV = Int(bytes[offset + 6])
+                    if minV > 0 && maxV >= minV {
+                        rangeMinHz = minV
+                        rangeMaxHz = maxV
+                    }
+                }
+            } else if let timing = parseDetailedTiming(bytes, offset: offset) {
+                timings.append(timing)
+            }
+        }
+
+        // Parse CTA-861 extension blocks (128 bytes each), verifying each block's checksum.
+        let declaredExtensions = Int(bytes[126])
+        let availableExtensions = min(declaredExtensions, (bytes.count - 128) / 128)
+        for extIdx in 0..<max(0, availableExtensions) {
+            let base = 128 + extIdx * 128
+            guard base + 128 <= bytes.count else { break }
+            guard verifyChecksum(bytes[base..<(base + 128)]) else { continue }
+            let tag = bytes[base]
+            if tag == 0x02 { // CTA-861 Extension
+                let dtdOffset = Int(bytes[base + 2])
+                if dtdOffset >= 4 && dtdOffset < 127 {
+                    var cursor = base + dtdOffset
+                    while cursor + 18 <= base + 127 {
+                        if bytes[cursor] == 0 && bytes[cursor + 1] == 0 {
+                            break
+                        }
+                        if let timing = parseDetailedTiming(bytes, offset: cursor) {
+                            timings.append(timing)
+                        }
+                        cursor += 18
+                    }
+                }
+            }
+        }
+
+        return ParsedEDID(
+            manufacturerID: manufacturerID,
+            productName: productName,
+            rangeMinHz: rangeMinHz,
+            rangeMaxHz: rangeMaxHz,
+            timings: timings,
+            extensionBlockCount: availableExtensions
+        )
+    }
+
+    private static func verifyChecksum(_ slice: ArraySlice<UInt8>) -> Bool {
+        var sum: UInt8 = 0
+        for b in slice {
+            sum &+= b
+        }
+        return sum == 0
+    }
+
+    private static func parseDetailedTiming(_ bytes: [UInt8], offset: Int) -> EDIDTiming? {
+        guard offset + 18 <= bytes.count else { return nil }
+        let pclk10k = Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
+        guard pclk10k > 0 else { return nil }
+
+        let hActive = Int(bytes[offset + 2]) | ((Int(bytes[offset + 4]) & 0xF0) << 4)
+        let hBlank = Int(bytes[offset + 3]) | ((Int(bytes[offset + 4]) & 0x0F) << 8)
+        let vActive = Int(bytes[offset + 5]) | ((Int(bytes[offset + 7]) & 0xF0) << 4)
+        let vBlank = Int(bytes[offset + 6]) | ((Int(bytes[offset + 7]) & 0x0F) << 8)
+
+        let hTotal = hActive + hBlank
+        let vTotal = vActive + vBlank
+        guard hActive >= 320, vActive >= 200, hTotal > 0, vTotal > 0 else { return nil }
+
+        let pixelClockHz = Double(pclk10k) * 10_000.0
+        let refreshHz = pixelClockHz / Double(hTotal * vTotal)
+        guard refreshHz >= 20.0 && refreshHz <= 600.0 else { return nil }
+
+        let interlaced = (bytes[offset + 17] & 0x80) != 0
+        return EDIDTiming(
+            width: hActive,
+            height: vActive,
+            refreshHz: (refreshHz * 100.0).rounded() / 100.0,
+            pixelClockMHz: (pixelClockHz / 1_000_000.0 * 100.0).rounded() / 100.0,
+            isInterlaced: interlaced
+        )
+    }
+}
+
+// MARK: - Display Inspection & Dock A/B Comparison
+
+public enum DisplayRefreshDiagnosis: Equatable, Codable, Sendable {
+    case higherModeInMacOS(currentHz: Double, offeredHz: Double)
+    case edidExceedsMacOS(edidHz: Double, offeredHz: Double)
+    case optimal
+    case unknown
+}
+
+public struct DisplayInspection: Identifiable, Equatable, Codable, Sendable {
+    public let id: String
+    public let displayID: UInt32
+    public let name: String
+    public let isBuiltIn: Bool
+    public let physicalWidth: Int
+    public let physicalHeight: Int
+    public let activeHz: Double?
+    public let macOSMaxOfferedHz: Double?
+    public let edidMaxHz: Double?
+    public let edidRangeMaxHz: Int?
+    public let linkSummary: String?
+    public let supportsHDR: Bool?
+    public let supportsVRR: Bool?
+    public let connectionDescription: String?
+
+    public init(
+        id: String,
+        displayID: UInt32,
+        name: String,
+        isBuiltIn: Bool,
+        physicalWidth: Int,
+        physicalHeight: Int,
+        activeHz: Double?,
+        macOSMaxOfferedHz: Double?,
+        edidMaxHz: Double?,
+        edidRangeMaxHz: Int?,
+        linkSummary: String?,
+        supportsHDR: Bool?,
+        supportsVRR: Bool?,
+        connectionDescription: String?
+    ) {
+        self.id = id
+        self.displayID = displayID
+        self.name = name
+        self.isBuiltIn = isBuiltIn
+        self.physicalWidth = physicalWidth
+        self.physicalHeight = physicalHeight
+        self.activeHz = activeHz
+        self.macOSMaxOfferedHz = macOSMaxOfferedHz
+        self.edidMaxHz = edidMaxHz
+        self.edidRangeMaxHz = edidRangeMaxHz
+        self.linkSummary = linkSummary
+        self.supportsHDR = supportsHDR
+        self.supportsVRR = supportsVRR
+        self.connectionDescription = connectionDescription
+    }
+
+    public var diagnosis: DisplayRefreshDiagnosis {
+        if let active = activeHz, let offered = macOSMaxOfferedHz, offered - active >= 2.0 {
+            return .higherModeInMacOS(currentHz: active, offeredHz: offered)
+        }
+        if let offered = macOSMaxOfferedHz, let edid = edidMaxHz, edid - offered >= 2.0 {
+            return .edidExceedsMacOS(edidHz: edid, offeredHz: offered)
+        }
+        if activeHz != nil && (macOSMaxOfferedHz != nil || edidMaxHz != nil) {
+            return .optimal
+        }
+        return .unknown
+    }
+}
+
+public struct DockComparisonSnapshot: Equatable, Codable, Sendable {
+    public let capturedAt: Date
+    public let displayName: String
+    public let physicalWidth: Int
+    public let physicalHeight: Int
+    public let activeHz: Double?
+    public let macOSMaxOfferedHz: Double?
+    public let edidMaxHz: Double?
+    public let linkSummary: String?
+    public let supportsHDR: Bool?
+    public let supportsVRR: Bool?
+
+    public init(from display: DisplayInspection, capturedAt: Date = Date()) {
+        self.capturedAt = capturedAt
+        self.displayName = display.name
+        self.physicalWidth = display.physicalWidth
+        self.physicalHeight = display.physicalHeight
+        self.activeHz = display.activeHz
+        self.macOSMaxOfferedHz = display.macOSMaxOfferedHz
+        self.edidMaxHz = display.edidMaxHz
+        self.linkSummary = display.linkSummary
+        self.supportsHDR = display.supportsHDR
+        self.supportsVRR = display.supportsVRR
+    }
+}
+
+public struct DockComparisonResult: Equatable, Sendable {
+    public enum Outcome: Equatable, Sendable {
+        case directUnlockedHigherMode(beforeHz: Double, afterHz: Double, whereChanged: String)
+        case baselineHadHigherMode(beforeHz: Double, afterHz: Double)
+        case identical
+        case mismatchWarning(reason: String)
+    }
+
+    public let baseline: DockComparisonSnapshot
+    public let current: DockComparisonSnapshot
+    public let cableAlsoChanged: Bool
+    public let outcome: Outcome
+
+    public static func compare(
+        baseline: DockComparisonSnapshot,
+        current: DockComparisonSnapshot,
+        cableAlsoChanged: Bool
+    ) -> DockComparisonResult {
+        if baseline.physicalWidth != current.physicalWidth || baseline.physicalHeight != current.physicalHeight {
+            return DockComparisonResult(
+                baseline: baseline,
+                current: current,
+                cableAlsoChanged: cableAlsoChanged,
+                outcome: .mismatchWarning(reason: "resolution")
+            )
+        }
+        let beforeOffered = baseline.macOSMaxOfferedHz ?? baseline.activeHz
+        let afterOffered = current.macOSMaxOfferedHz ?? current.activeHz
+
+        if let b = beforeOffered, let a = afterOffered {
+            if a - b >= 2.0 {
+                var places: [String] = []
+                if let be = baseline.edidMaxHz, let ae = current.edidMaxHz, ae - be >= 2.0 {
+                    places.append("EDID")
+                }
+                if let bo = baseline.macOSMaxOfferedHz, let ao = current.macOSMaxOfferedHz, ao - bo >= 2.0 {
+                    places.append("macOS")
+                }
+                if let ba = baseline.activeHz, let aa = current.activeHz, aa - ba >= 2.0 {
+                    places.append("active")
+                }
+                if places.isEmpty { places.append("macOS") }
+                return DockComparisonResult(
+                    baseline: baseline,
+                    current: current,
+                    cableAlsoChanged: cableAlsoChanged,
+                    outcome: .directUnlockedHigherMode(
+                        beforeHz: b,
+                        afterHz: a,
+                        whereChanged: places.joined(separator: " + ")
+                    )
+                )
+            }
+            if b - a >= 2.0 {
+                return DockComparisonResult(
+                    baseline: baseline,
+                    current: current,
+                    cableAlsoChanged: cableAlsoChanged,
+                    outcome: .baselineHadHigherMode(beforeHz: b, afterHz: a)
+                )
+            }
+        }
+        return DockComparisonResult(
+            baseline: baseline,
+            current: current,
+            cableAlsoChanged: cableAlsoChanged,
+            outcome: .identical
+        )
+    }
+}
+
+// MARK: - USB-C / Thunderbolt Port & Honest Pinout Mode Diagram
+
+public enum HardwarePortKind: String, Codable, Sendable {
+    case usbC
+    case hdmi
+    case other
+}
+
+public enum PlugOrientation: Int, Codable, Sendable {
+    case normal = 1
+    case flipped = 2
+}
+
+public enum DisplayPortTransportMode: String, Codable, Sendable {
+    case none
+    case dpAltMode
+    case usb4Tunnel
+}
+
+public struct EMarkerCapability: Equatable, Codable, Sendable {
+    public let productTypeDescription: String
+    public let maxCurrentAmps: Int?
+    public let maxVoltageVolts: Int?
+    public let maxRatedWatts: Int?
+    public let speedDescription: String?
+    public let specRevision: Int?
+
+    public init(
+        productTypeDescription: String,
+        maxCurrentAmps: Int?,
+        maxVoltageVolts: Int?,
+        maxRatedWatts: Int?,
+        speedDescription: String?,
+        specRevision: Int?
+    ) {
+        self.productTypeDescription = productTypeDescription
+        self.maxCurrentAmps = maxCurrentAmps
+        self.maxVoltageVolts = maxVoltageVolts
+        self.maxRatedWatts = maxRatedWatts
+        self.speedDescription = speedDescription
+        self.specRevision = specRevision
+    }
+
+    /// Parses USB-PD 3.0+ SOP' Passive/Active Cable VDO (`VDO[3]`) from `IOPortTransportComponentCCUSBPDSOPp`.
+    public static func parse(
+        vdos: [Data],
+        productTypeDescription: String,
+        specRevision: Int?
+    ) -> EMarkerCapability? {
+        guard !vdos.isEmpty else { return nil }
+        // In USB-PD Discover Identity response: VDO[0] = ID Header, VDO[1] = Cert Stat, VDO[2] = Product, VDO[3] = Cable VDO.
+        guard vdos.count >= 4, vdos[3].count >= 4 else {
+            return EMarkerCapability(
+                productTypeDescription: productTypeDescription,
+                maxCurrentAmps: nil,
+                maxVoltageVolts: nil,
+                maxRatedWatts: nil,
+                speedDescription: nil,
+                specRevision: specRevision
+            )
+        }
+        let raw = vdos[3]
+        let cableVDO: UInt32 =
+            UInt32(raw[raw.startIndex]) |
+            (UInt32(raw[raw.startIndex + 1]) << 8) |
+            (UInt32(raw[raw.startIndex + 2]) << 16) |
+            (UInt32(raw[raw.startIndex + 3]) << 24)
+
+        let speedBits = cableVDO & 0x7
+        let speedDescription: String? = switch speedBits {
+        case 0: "USB 2.0"
+        case 1: "USB 3.2 Gen 1 (5 Gbps)"
+        case 2: "USB 3.2 Gen 2 (10 Gbps)"
+        case 3: "USB4 Gen 3 (40 Gbps)"
+        case 4: "USB4 Gen 4 (80 Gbps)"
+        default: nil
+        }
+
+        let currentBits = (cableVDO >> 5) & 0x3
+        let maxCurrentAmps: Int? = switch currentBits {
+        case 1: 3
+        case 2: 5
+        default: nil
+        }
+
+        let voltageBits = (cableVDO >> 9) & 0x3
+        let maxVoltageVolts: Int? = switch voltageBits {
+        case 0: 20
+        case 1: 30
+        case 2: 40
+        case 3: 50
+        default: nil
+        }
+
+        let maxRatedWatts: Int?
+        if let amps = maxCurrentAmps, let volts = maxVoltageVolts {
+            // USB-PD EPR 50V rating caps nominal EPR power at 240W (48V * 5A).
+            maxRatedWatts = (volts == 50 && amps == 5) ? 240 : (amps * volts)
+        } else {
+            maxRatedWatts = nil
+        }
+
+        return EMarkerCapability(
+            productTypeDescription: productTypeDescription,
+            maxCurrentAmps: maxCurrentAmps,
+            maxVoltageVolts: maxVoltageVolts,
+            maxRatedWatts: maxRatedWatts,
+            speedDescription: speedDescription,
+            specRevision: specRevision
+        )
+    }
+}
+
+public struct USBCPortInspection: Identifiable, Equatable, Codable, Sendable {
+    public let id: String
+    public let name: String
+    public let portKind: HardwarePortKind
+    public let portNumber: Int
+    public let isConnected: Bool
+    public let plugOrientation: PlugOrientation?
+    public let activeTransports: [String]
+    public let activeCable: Bool?
+    public let opticalCable: Bool?
+    public let dpMode: DisplayPortTransportMode
+    public let dpLinkSummary: String?
+    public let dpDisplayName: String?
+    public let emarker: EMarkerCapability?
+    public let connectedDeviceNames: [String]
+
+    public init(
+        id: String,
+        name: String,
+        portKind: HardwarePortKind,
+        portNumber: Int,
+        isConnected: Bool,
+        plugOrientation: PlugOrientation?,
+        activeTransports: [String],
+        activeCable: Bool?,
+        opticalCable: Bool?,
+        dpMode: DisplayPortTransportMode,
+        dpLinkSummary: String?,
+        dpDisplayName: String?,
+        emarker: EMarkerCapability?,
+        connectedDeviceNames: [String]
+    ) {
+        self.id = id
+        self.name = name
+        self.portKind = portKind
+        self.portNumber = portNumber
+        self.isConnected = isConnected
+        self.plugOrientation = plugOrientation
+        self.activeTransports = activeTransports
+        self.activeCable = activeCable
+        self.opticalCable = opticalCable
+        self.dpMode = dpMode
+        self.dpLinkSummary = dpLinkSummary
+        self.dpDisplayName = dpDisplayName
+        self.emarker = emarker
+        self.connectedDeviceNames = connectedDeviceNames
+    }
+}
+
+public enum TypeCPinRole: String, Equatable, Sendable {
+    case gnd
+    case vbus
+    case cc
+    case vconn
+    case usb2
+    case usb3
+    case displayPort
+    case usb4
+    case sbuAux
+    case inactive
+}
+
+public struct TypeCPinSpec: Identifiable, Equatable, Sendable {
+    public let id: String // "A1"..."A12", "B12"..."B1"
+    public let pinName: String
+    public let signalLabel: String
+    public let role: TypeCPinRole
+    public let isActive: Bool
+}
+
+public enum TypeCPinoutMapper {
+    /// Generates an honest USB-C 24-pin diagram strictly by specification.
+    /// High-speed pairs and CC/VCONN are highlighted ONLY when the port is connected and its orientation & active transports are known.
+    public static func rows(for port: USBCPortInspection) -> (top: [TypeCPinSpec], bottom: [TypeCPinSpec]) {
+        let transports = Set(port.activeTransports.map { $0.uppercased() })
+        let knownState = port.isConnected && port.plugOrientation != nil && !transports.isEmpty
+        let flipped = port.plugOrientation == .flipped
+
+        let hasUSB4 = transports.contains("USB4") || transports.contains("TBT3") || transports.contains("THUNDERBOLT")
+        let hasDPAlt = port.dpMode == .dpAltMode
+        let hasUSB3 = transports.contains("USB3")
+        let hasUSB2 = transports.contains("USB2")
+        let hasCC = transports.contains("CC")
+        let hasVCONN = port.emarker != nil || port.activeCable == true
+
+        // Determine high-speed pair assignments by specification:
+        // - USB4 / 4-lane DP Alt Mode uses all 4 differential pairs (TX1, RX1, TX2, RX2).
+        // - 2-lane DP Alt Mode + USB3 splits TX1/RX1 for USB3 and TX2/RX2 for DP (or vice versa on flip).
+        // - USB3 only activates TX1/RX1 (normal) or TX2/RX2 (flipped).
+        func hsRole(sideIsA: Bool, isTX: Bool) -> (TypeCPinRole, String, Bool) {
+            guard knownState else { return (.inactive, isTX ? "TX" : "RX", false) }
+            if hasUSB4 {
+                return (.usb4, isTX ? "USB4" : "USB4", true)
+            }
+            if hasDPAlt && !hasUSB3 {
+                return (.displayPort, "DP", true)
+            }
+            if hasDPAlt && hasUSB3 {
+                let primarySideIsA = !flipped
+                if sideIsA == primarySideIsA {
+                    return (.usb3, isTX ? "TX" : "RX", true)
+                } else {
+                    return (.displayPort, "DP", true)
+                }
+            }
+            if hasUSB3 {
+                let activeSideIsA = !flipped
+                if sideIsA == activeSideIsA {
+                    return (.usb3, isTX ? "TX" : "RX", true)
+                }
+                return (.inactive, isTX ? "TX" : "RX", false)
+            }
+            return (.inactive, isTX ? "TX" : "RX", false)
+        }
+
+        let aTX = hsRole(sideIsA: true, isTX: true)
+        let aRX = hsRole(sideIsA: true, isTX: false)
+        let bTX = hsRole(sideIsA: false, isTX: true)
+        let bRX = hsRole(sideIsA: false, isTX: false)
+
+        let ccActiveOnA = knownState && hasCC && !flipped
+        let ccActiveOnB = knownState && hasCC && flipped
+        let vconnOnA = knownState && hasVCONN && flipped
+        let vconnOnB = knownState && hasVCONN && !flipped
+        let auxActive = knownState && (hasDPAlt || hasUSB4)
+        let usb2OnA = knownState && hasUSB2 && !flipped
+        let usb2OnB = knownState && hasUSB2 && flipped
+        let powerActive = knownState
+
+        let top: [TypeCPinSpec] = [
+            TypeCPinSpec(id: "A1", pinName: "A1", signalLabel: "GND", role: .gnd, isActive: powerActive),
+            TypeCPinSpec(id: "A2", pinName: "A2", signalLabel: aTX.1, role: aTX.0, isActive: aTX.2),
+            TypeCPinSpec(id: "A3", pinName: "A3", signalLabel: aTX.1, role: aTX.0, isActive: aTX.2),
+            TypeCPinSpec(id: "A4", pinName: "A4", signalLabel: "VBUS", role: .vbus, isActive: powerActive),
+            TypeCPinSpec(id: "A5", pinName: "A5", signalLabel: vconnOnA ? "VCN" : "CC1", role: vconnOnA ? .vconn : (ccActiveOnA ? .cc : .inactive), isActive: ccActiveOnA || vconnOnA),
+            TypeCPinSpec(id: "A6", pinName: "A6", signalLabel: "D+", role: usb2OnA ? .usb2 : .inactive, isActive: usb2OnA),
+            TypeCPinSpec(id: "A7", pinName: "A7", signalLabel: "D-", role: usb2OnA ? .usb2 : .inactive, isActive: usb2OnA),
+            TypeCPinSpec(id: "A8", pinName: "A8", signalLabel: auxActive ? "AUX" : "SBU1", role: auxActive ? .sbuAux : .inactive, isActive: auxActive),
+            TypeCPinSpec(id: "A9", pinName: "A9", signalLabel: "VBUS", role: .vbus, isActive: powerActive),
+            TypeCPinSpec(id: "A10", pinName: "A10", signalLabel: bRX.1, role: bRX.0, isActive: bRX.2),
+            TypeCPinSpec(id: "A11", pinName: "A11", signalLabel: bRX.1, role: bRX.0, isActive: bRX.2),
+            TypeCPinSpec(id: "A12", pinName: "A12", signalLabel: "GND", role: .gnd, isActive: powerActive),
+        ]
+
+        let bottom: [TypeCPinSpec] = [
+            TypeCPinSpec(id: "B12", pinName: "B12", signalLabel: "GND", role: .gnd, isActive: powerActive),
+            TypeCPinSpec(id: "B11", pinName: "B11", signalLabel: aRX.1, role: aRX.0, isActive: aRX.2),
+            TypeCPinSpec(id: "B10", pinName: "B10", signalLabel: aRX.1, role: aRX.0, isActive: aRX.2),
+            TypeCPinSpec(id: "B9", pinName: "B9", signalLabel: "VBUS", role: .vbus, isActive: powerActive),
+            TypeCPinSpec(id: "B8", pinName: "B8", signalLabel: auxActive ? "AUX" : "SBU2", role: auxActive ? .sbuAux : .inactive, isActive: auxActive),
+            TypeCPinSpec(id: "B7", pinName: "B7", signalLabel: "D-", role: usb2OnB ? .usb2 : .inactive, isActive: usb2OnB),
+            TypeCPinSpec(id: "B6", pinName: "B6", signalLabel: "D+", role: usb2OnB ? .usb2 : .inactive, isActive: usb2OnB),
+            TypeCPinSpec(id: "B5", pinName: "B5", signalLabel: vconnOnB ? "VCN" : "CC2", role: vconnOnB ? .vconn : (ccActiveOnB ? .cc : .inactive), isActive: ccActiveOnB || vconnOnB),
+            TypeCPinSpec(id: "B4", pinName: "B4", signalLabel: "VBUS", role: .vbus, isActive: powerActive),
+            TypeCPinSpec(id: "B3", pinName: "B3", signalLabel: bTX.1, role: bTX.0, isActive: bTX.2),
+            TypeCPinSpec(id: "B2", pinName: "B2", signalLabel: bTX.1, role: bTX.0, isActive: bTX.2),
+            TypeCPinSpec(id: "B1", pinName: "B1", signalLabel: "GND", role: .gnd, isActive: powerActive),
+        ]
+
+        return (top, bottom)
+    }
+}
+
+// MARK: - Peripheral Batteries with Honest Freshness
+
+public struct PeripheralBatteryItem: Identifiable, Equatable, Codable, Sendable {
+    public let id: String
+    public let name: String
+    public let transport: String
+    public let batteryPercent: Int?
+    public let isConnected: Bool
+    /// When the reported percentage was actually observed to change (nil if never observed changing or no battery report).
+    public let reportChangedAt: Date?
+    public let lastSeenAt: Date
+
+    public init(
+        id: String,
+        name: String,
+        transport: String,
+        batteryPercent: Int?,
+        isConnected: Bool,
+        reportChangedAt: Date?,
+        lastSeenAt: Date
+    ) {
+        self.id = id
+        self.name = name
+        self.transport = transport
+        self.batteryPercent = batteryPercent
+        self.isConnected = isConnected
+        self.reportChangedAt = reportChangedAt
+        self.lastSeenAt = lastSeenAt
+    }
+}
+
+public final class PeripheralBatteryCache: @unchecked Sendable {
+    private let defaults: UserDefaults
+    private let storageKey: String
+    private let lock = NSLock()
+    private var records: [String: PeripheralBatteryItem] = [:]
+
+    public init(defaults: UserDefaults = .standard, storageKey: String = "purrcore.peripheralBatteryCache.v1") {
+        self.defaults = defaults
+        self.storageKey = storageKey
+        if let data = defaults.data(forKey: storageKey),
+           let decoded = try? JSONDecoder().decode([String: PeripheralBatteryItem].self, from: data)
+        {
+            self.records = decoded
+        }
+    }
+
+    /// Merges newly sampled devices without resetting `reportChangedAt` when a cached percent repeats unchanged.
+    public func merge(liveDevices: [PeripheralBatteryItem], now: Date = Date()) -> [PeripheralBatteryItem] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let liveIDs = Set(liveDevices.map(\.id))
+
+        // Mark previously cached devices that disappeared as disconnected, preserving their last known percent & timestamps.
+        for (key, existing) in records where !liveIDs.contains(key) {
+            // Drop disconnected devices older than 24 hours so stale clutter fades naturally.
+            if now.timeIntervalSince(existing.lastSeenAt) > 24 * 3_600 {
+                records.removeValue(forKey: key)
+            } else if existing.isConnected {
+                records[key] = PeripheralBatteryItem(
+                    id: existing.id,
+                    name: existing.name,
+                    transport: existing.transport,
+                    batteryPercent: existing.batteryPercent,
+                    isConnected: false,
+                    reportChangedAt: existing.reportChangedAt,
+                    lastSeenAt: existing.lastSeenAt
+                )
+            }
+        }
+
+        for device in liveDevices {
+            if let existing = records[device.id] {
+                let effectivePercent = device.batteryPercent ?? existing.batteryPercent
+                let changedAt: Date?
+                if let newP = device.batteryPercent {
+                    if existing.batteryPercent != newP {
+                        changedAt = now
+                    } else {
+                        // Never reset measurement age on repeated identical reads!
+                        changedAt = existing.reportChangedAt
+                    }
+                } else {
+                    changedAt = existing.reportChangedAt
+                }
+                records[device.id] = PeripheralBatteryItem(
+                    id: device.id,
+                    name: device.name,
+                    transport: device.transport,
+                    batteryPercent: effectivePercent,
+                    isConnected: true,
+                    reportChangedAt: changedAt,
+                    lastSeenAt: now
+                )
+            } else {
+                // First time seeing this device: if it reports a battery percent we only know when we read it,
+                // NOT when the hardware measured it — keep reportChangedAt = nil until an actual report delta occurs.
+                records[device.id] = PeripheralBatteryItem(
+                    id: device.id,
+                    name: device.name,
+                    transport: device.transport,
+                    batteryPercent: device.batteryPercent,
+                    isConnected: true,
+                    reportChangedAt: nil,
+                    lastSeenAt: now
+                )
+            }
+        }
+
+        if let data = try? JSONEncoder().encode(records) {
+            defaults.set(data, forKey: storageKey)
+        }
+
+        return records.values.sorted { lhs, rhs in
+            if lhs.isConnected != rhs.isConnected { return lhs.isConnected && !rhs.isConnected }
+            if (lhs.batteryPercent != nil) != (rhs.batteryPercent != nil) { return lhs.batteryPercent != nil }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+}
+
+// MARK: - Honest Power & Optional Home Assistant Smart Plug
+
+public enum BuiltInPowerReading: Equatable, Codable, Sendable {
+    case batteryFlow(watts: Double, isCharging: Bool, adapterWatts: Int?)
+    case unavailableOnDesktop
+    case unavailable
+}
+
+public struct HomeAssistantPlugConfig: Equatable, Codable, Sendable {
+    public var enabled: Bool
+    public var baseURL: String
+    public var entityID: String
+    public var displayName: String
+
+    public init(enabled: Bool = false, baseURL: String = "", entityID: String = "", displayName: String = "") {
+        self.enabled = enabled
+        self.baseURL = baseURL
+        self.entityID = entityID
+        self.displayName = displayName
+    }
+
+    public var isConfigured: Bool {
+        enabled && !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !entityID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+public struct HomeAssistantPlugReading: Equatable, Codable, Sendable {
+    public let label: String
+    public let watts: Double
+    public let peak60sWatts: Double
+    public let fetchedAt: Date
+    public let errorMessage: String?
+
+    public init(label: String, watts: Double, peak60sWatts: Double, fetchedAt: Date, errorMessage: String? = nil) {
+        self.label = label
+        self.watts = watts
+        self.peak60sWatts = peak60sWatts
+        self.fetchedAt = fetchedAt
+        self.errorMessage = errorMessage
+    }
+}
+
+public enum HomeAssistantTokenStore {
+    private static let service = "io.github.purrcore.PurrCore.ha-power"
+    private static let account = "access-token"
+
+    public static func loadToken() -> String {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+            kSecReturnData: true,
+            kSecMatchLimit: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let token = String(data: data, encoding: .utf8)
+        else { return "" }
+        return token
+    }
+
+    public static func saveToken(_ token: String) {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account
+        ]
+        SecItemDelete(query as CFDictionary)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
+        var insert = query
+        insert[kSecValueData] = data
+        SecItemAdd(insert as CFDictionary, nil)
+    }
+}
+
+public actor HomeAssistantPowerClient {
+    private var samples: [(Date, Double)] = []
+
+    public init() {}
+
+    public func fetchReading(config: HomeAssistantPlugConfig, token: String, now: Date = Date()) async -> HomeAssistantPlugReading? {
+        guard config.isConfigured else { return nil }
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty else {
+            return HomeAssistantPlugReading(label: effectiveLabel(config), watts: 0, peak60sWatts: 0, fetchedAt: now, errorMessage: "token_missing")
+        }
+        var base = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        let entity = config.entityID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: "\(base)/api/states/\(entity)"),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https")
+        else {
+            return HomeAssistantPlugReading(label: effectiveLabel(config), watts: 0, peak60sWatts: 0, fetchedAt: now, errorMessage: "invalid_url")
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 5
+        req.setValue("Bearer \(cleanToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                return HomeAssistantPlugReading(label: effectiveLabel(config), watts: 0, peak60sWatts: 0, fetchedAt: now, errorMessage: "http_error")
+            }
+            struct HAState: Decodable {
+                let state: String
+                let attributes: [String: AnyCodableValue]?
+            }
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let stateStr = json["state"] as? String,
+                  let watts = Double(stateStr.replacingOccurrences(of: ",", with: ".")),
+                  watts.isFinite
+            else {
+                return HomeAssistantPlugReading(label: effectiveLabel(config), watts: 0, peak60sWatts: 0, fetchedAt: now, errorMessage: "parse_error")
+            }
+            let attrs = json["attributes"] as? [String: Any]
+            let friendlyName = (attrs?["friendly_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = !config.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? config.displayName
+                : (friendlyName ?? entity)
+
+            samples.append((now, watts))
+            samples.removeAll { now.timeIntervalSince($0.0) > 60 }
+            let peak = samples.map(\.1).max() ?? watts
+
+            return HomeAssistantPlugReading(
+                label: label,
+                watts: watts,
+                peak60sWatts: peak,
+                fetchedAt: now,
+                errorMessage: nil
+            )
+        } catch {
+            return HomeAssistantPlugReading(label: effectiveLabel(config), watts: 0, peak60sWatts: 0, fetchedAt: now, errorMessage: "network_error")
+        }
+    }
+
+    private func effectiveLabel(_ config: HomeAssistantPlugConfig) -> String {
+        let custom = config.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return custom.isEmpty ? config.entityID : custom
+    }
+}
+
+private enum AnyCodableValue: Decodable {
+    case other
+    init(from decoder: Decoder) throws { self = .other }
+}
+
+// MARK: - Complete Hardware Snapshot
+
+public struct HardwareSnapshot: Equatable, Sendable {
+    public let capturedAt: Date
+    public let displays: [DisplayInspection]
+    public let ports: [USBCPortInspection]
+    public let peripherals: [PeripheralBatteryItem]
+    public let builtInPower: BuiltInPowerReading
+    public let externalPlug: HomeAssistantPlugReading?
+
+    public static let empty = HardwareSnapshot(
+        capturedAt: .distantPast,
+        displays: [],
+        ports: [],
+        peripherals: [],
+        builtInPower: .unavailable,
+        externalPlug: nil
+    )
+
+    public init(
+        capturedAt: Date,
+        displays: [DisplayInspection],
+        ports: [USBCPortInspection],
+        peripherals: [PeripheralBatteryItem],
+        builtInPower: BuiltInPowerReading,
+        externalPlug: HomeAssistantPlugReading?
+    ) {
+        self.capturedAt = capturedAt
+        self.displays = displays
+        self.ports = ports
+        self.peripherals = peripherals
+        self.builtInPower = builtInPower
+        self.externalPlug = externalPlug
+    }
+}
+
+// MARK: - Diagnostic Verdict Engine (Astra-Approved Conditions)
+
+public enum DiagnosticVerdictDestination: Equatable, Sendable {
+    case memory
+    case cpu
+    case hardwareDisplays
+    case hardwarePeripherals
+}
+
+public struct DiagnosticVerdict: Equatable, Sendable {
+    public enum Severity: Int, Comparable, Sendable {
+        case info = 1
+        case warning = 2
+        case critical = 3
+
+        public static func < (lhs: Severity, rhs: Severity) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+    }
+
+    public enum Kind: Equatable, Sendable {
+        case highMemoryPressure(minutes: Int, critical: Bool)
+        case sustainedHighCPU(percent: Double, minutes: Int)
+        case displayHigherModeInMacOS(displayName: String, currentHz: Int, offeredHz: Int)
+        case displayEDIDExceedsMacOS(displayName: String, edidHz: Int, offeredHz: Int)
+        case lowPeripheralBattery(deviceName: String, percent: Int)
+    }
+
+    public let kind: Kind
+    public let severity: Severity
+    public let destination: DiagnosticVerdictDestination
+
+    public init(kind: Kind, severity: Severity, destination: DiagnosticVerdictDestination) {
+        self.kind = kind
+        self.severity = severity
+        self.destination = destination
+    }
+}
+
+public enum DiagnosticVerdictEngine {
+    /// Returns ONE verifiable diagnostic fact, or `nil` when nothing warrants interrupting the user.
+    /// Rules (per Astra):
+    /// 1. Fresh sustained pressure/load always outranks static display mismatches.
+    /// 2. Swap alone is never treated as proof of RAM shortage — only sustained macOS memory pressure.
+    /// 3. Never fabricates "everything is fine"; silence means no confirmed issue.
+    public static func evaluate(
+        snapshot: SystemSnapshot,
+        hardware: HardwareSnapshot,
+        sustainedPressureSeconds: TimeInterval,
+        sustainedHighCPUSeconds: TimeInterval,
+        now: Date = Date()
+    ) -> DiagnosticVerdict? {
+        // Priority 1: Sustained high/critical memory pressure (>= 120s).
+        if snapshot.availability.memory,
+           (snapshot.memory.pressure == .critical || snapshot.memory.pressure == .warning),
+           sustainedPressureSeconds >= 120
+        {
+            let mins = max(2, Int((sustainedPressureSeconds / 60.0).rounded(.down)))
+            let isCritical = snapshot.memory.pressure == .critical
+            return DiagnosticVerdict(
+                kind: .highMemoryPressure(minutes: mins, critical: isCritical),
+                severity: isCritical ? .critical : .warning,
+                destination: .memory
+            )
+        }
+
+        // Priority 2: Sustained high CPU (>= 120s above 85%).
+        if snapshot.availability.cpu, snapshot.cpuPercent >= 85.0, sustainedHighCPUSeconds >= 120 {
+            let mins = max(2, Int((sustainedHighCPUSeconds / 60.0).rounded(.down)))
+            return DiagnosticVerdict(
+                kind: .sustainedHighCPU(percent: snapshot.cpuPercent, minutes: mins),
+                severity: .warning,
+                destination: .cpu
+            )
+        }
+
+        // Priority 3: Verified display refresh rate discrepancy (fresh hardware snapshot < 10 min old).
+        if now.timeIntervalSince(hardware.capturedAt) < 600 {
+            for display in hardware.displays where !display.isBuiltIn {
+                switch display.diagnosis {
+                case let .higherModeInMacOS(currentHz, offeredHz):
+                    return DiagnosticVerdict(
+                        kind: .displayHigherModeInMacOS(
+                            displayName: display.name,
+                            currentHz: Int(currentHz.rounded()),
+                            offeredHz: Int(offeredHz.rounded())
+                        ),
+                        severity: .info,
+                        destination: .hardwareDisplays
+                    )
+                case let .edidExceedsMacOS(edidHz, offeredHz):
+                    return DiagnosticVerdict(
+                        kind: .displayEDIDExceedsMacOS(
+                            displayName: display.name,
+                            edidHz: Int(edidHz.rounded()),
+                            offeredHz: Int(offeredHz.rounded())
+                        ),
+                        severity: .info,
+                        destination: .hardwareDisplays
+                    )
+                case .optimal, .unknown:
+                    continue
+                }
+            }
+        }
+
+        // Priority 4: Fresh low peripheral battery (<= 15%, connected).
+        if let low = hardware.peripherals.first(where: { $0.isConnected && ($0.batteryPercent ?? 100) <= 15 }) {
+            if let pct = low.batteryPercent {
+                return DiagnosticVerdict(
+                    kind: .lowPeripheralBattery(deviceName: low.name, percent: pct),
+                    severity: .warning,
+                    destination: .hardwarePeripherals
+                )
+            }
+        }
+
+        return nil
+    }
+}
+
+// MARK: - Live Zero-Root Hardware Sampler
+
+public final class HardwareInspector: @unchecked Sendable {
+    private let batteryCache: PeripheralBatteryCache
+
+    public init(batteryCache: PeripheralBatteryCache = PeripheralBatteryCache()) {
+        self.batteryCache = batteryCache
+    }
+
+    public func sample(externalPlug: HomeAssistantPlugReading? = nil, now: Date = Date()) -> HardwareSnapshot {
+        let portResult = readPortsAndDisplayLinks()
+        let displays = readDisplays(dpLinks: portResult.displayLinks)
+        let peripherals = readPeripherals(now: now)
+        let power = readBuiltInPower()
+
+        return HardwareSnapshot(
+            capturedAt: now,
+            displays: displays,
+            ports: portResult.ports,
+            peripherals: peripherals,
+            builtInPower: power,
+            externalPlug: externalPlug
+        )
+    }
+
+    // MARK: - Displays (CoreGraphics + IOKit AppleCLCD2/EDID)
+
+    private struct DisplayLinkInfo {
+        let productName: String?
+        let edidData: Data?
+        let linkSummary: String?
+        let connectionDescription: String?
+    }
+
+    private struct CLCDDisplayMeta {
+        let productName: String?
+        let maxRefreshRate: Double?
+        let nativeWidth: Int?
+        let nativeHeight: Int?
+        let supportsHDR: Bool?
+        let supportsVRR: Bool?
+    }
+
+    private func readDisplays(dpLinks: [DisplayLinkInfo]) -> [DisplayInspection] {
+        var displayCount: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+        guard CGGetOnlineDisplayList(displayCount, &ids, &displayCount) == .success else { return [] }
+
+        let clcdMetas = readCLCDDisplayAttributes()
+        let legacyEDIDs = readIODisplayEDIDs()
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+
+        var results: [DisplayInspection] = []
+        for (index, displayID) in ids.prefix(Int(displayCount)).enumerated() {
+            let isBuiltIn = CGDisplayIsBuiltin(displayID) != 0
+            let currentMode = CGDisplayCopyDisplayMode(displayID)
+            let physW = currentMode?.pixelWidth ?? CGDisplayPixelsWide(displayID)
+            let physH = currentMode?.pixelHeight ?? CGDisplayPixelsHigh(displayID)
+            let rawActiveHz = currentMode?.refreshRate ?? 0
+            let activeHz: Double? = rawActiveHz > 0 ? (rawActiveHz * 100.0).rounded() / 100.0 : nil
+
+            var maxOfferedHz: Double? = activeHz
+            if let allModes = CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode] {
+                for mode in allModes where mode.pixelWidth == physW && mode.pixelHeight == physH {
+                    let hz = mode.refreshRate
+                    if hz > 0 {
+                        maxOfferedHz = max(maxOfferedHz ?? 0, (hz * 100.0).rounded() / 100.0)
+                    }
+                }
+            }
+
+            // Match IOKit display attributes and DP/HDMI link info cleanly.
+            let matchedCLCD: CLCDDisplayMeta? = clcdMetas.first(where: {
+                if let nw = $0.nativeWidth, let nh = $0.nativeHeight, nw == physW && nh == physH {
+                    return true
+                }
+                return false
+            }) ?? (index < clcdMetas.count ? clcdMetas[index] : nil)
+
+            let matchedLink: DisplayLinkInfo? = {
+                if let name = matchedCLCD?.productName,
+                   let byName = dpLinks.first(where: { $0.productName == name })
+                {
+                    return byName
+                }
+                if !isBuiltIn {
+                    return dpLinks.first(where: { $0.edidData != nil || $0.linkSummary != nil })
+                }
+                return nil
+            }()
+
+            let edidBytes = matchedLink?.edidData ?? (!isBuiltIn ? legacyEDIDs.first : nil)
+            let parsedEDID = edidBytes.flatMap(EDIDParser.parse)
+
+            let edidMaxAtRes = parsedEDID?.maxDeclaredHz(width: physW, height: physH)
+                ?? matchedCLCD?.maxRefreshRate
+                ?? parsedEDID?.overallMaxDeclaredHz
+
+            let displayName = parsedEDID?.productName
+                ?? matchedCLCD?.productName
+                ?? matchedLink?.productName
+                ?? (isBuiltIn ? "Built-in Display" : "External Display \(index + 1)")
+
+            results.append(DisplayInspection(
+                id: "display-\(displayID)",
+                displayID: displayID,
+                name: displayName,
+                isBuiltIn: isBuiltIn,
+                physicalWidth: physW,
+                physicalHeight: physH,
+                activeHz: activeHz,
+                macOSMaxOfferedHz: maxOfferedHz,
+                edidMaxHz: edidMaxAtRes,
+                edidRangeMaxHz: parsedEDID?.rangeMaxHz,
+                linkSummary: matchedLink?.linkSummary,
+                supportsHDR: matchedCLCD?.supportsHDR,
+                supportsVRR: matchedCLCD?.supportsVRR,
+                connectionDescription: matchedLink?.connectionDescription
+            ))
+        }
+        return results
+    }
+
+    private func readCLCDDisplayAttributes() -> [CLCDDisplayMeta] {
+        var metas: [CLCDDisplayMeta] = []
+        for className in ["AppleCLCD2", "IOMobileFramebufferShim"] {
+            var iterator: io_iterator_t = 0
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(className), &iterator) == KERN_SUCCESS else {
+                continue
+            }
+            defer { IOObjectRelease(iterator) }
+            var service = IOIteratorNext(iterator)
+            while service != 0 {
+                defer { IOObjectRelease(service); service = IOIteratorNext(iterator) }
+                guard let props = readProperties(of: service),
+                      let attrs = props["DisplayAttributes"] as? [String: Any]
+                else { continue }
+
+                let prodAttrs = attrs["ProductAttributes"] as? [String: Any]
+                let name = prodAttrs?["ProductName"] as? String
+                let maxHz = (attrs["MaximumRefreshRate"] as? NSNumber)?.doubleValue
+                let nativeW = (attrs["NativeFormatHorizontalPixels"] as? NSNumber)?.intValue
+                let nativeH = (attrs["NativeFormatVerticalPixels"] as? NSNumber)?.intValue
+                let hdr = (attrs["SupportsPQEOTF"] as? Bool) ?? (attrs["SupportsHDRGammaEOTF"] as? Bool)
+                let vrr = attrs["SupportsVariableRefreshRate"] as? Bool
+
+                if name != nil || maxHz != nil {
+                    let meta = CLCDDisplayMeta(
+                        productName: name,
+                        maxRefreshRate: maxHz,
+                        nativeWidth: nativeW,
+                        nativeHeight: nativeH,
+                        supportsHDR: hdr,
+                        supportsVRR: vrr
+                    )
+                    if !metas.contains(where: { $0.productName == meta.productName && $0.nativeWidth == meta.nativeWidth }) {
+                        metas.append(meta)
+                    }
+                }
+            }
+        }
+        return metas
+    }
+
+    private func readIODisplayEDIDs() -> [Data] {
+        var results: [Data] = []
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IODisplayConnect"), &iterator) == KERN_SUCCESS else {
+            return results
+        }
+        defer { IOObjectRelease(iterator) }
+        var service = IOIteratorNext(iterator)
+        while service != 0 {
+            defer { IOObjectRelease(service); service = IOIteratorNext(iterator) }
+            if let props = readProperties(of: service), let edid = props["IODisplayEDID"] as? Data {
+                results.append(edid)
+            }
+        }
+        return results
+    }
+
+    // MARK: - USB-C / Thunderbolt / HDMI Ports (`IOPort`)
+
+    private func readPortsAndDisplayLinks() -> (ports: [USBCPortInspection], displayLinks: [DisplayLinkInfo]) {
+        var ports: [USBCPortInspection] = []
+        var displayLinks: [DisplayLinkInfo] = []
+
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPort"), &iterator) == KERN_SUCCESS else {
+            return ([], [])
+        }
+        defer { IOObjectRelease(iterator) }
+
+        var service = IOIteratorNext(iterator)
+        while service != 0 {
+            defer { IOObjectRelease(service); service = IOIteratorNext(iterator) }
+            guard let props = readProperties(of: service) else { continue }
+            guard (props["BuiltIn"] as? Bool) == true else { continue }
+
+            var nameBuf = [CChar](repeating: 0, count: 128)
+            IORegistryEntryGetName(service, &nameBuf)
+            let rawName = String(cString: nameBuf)
+
+            let portTypeCode = (props["PortType"] as? NSNumber)?.intValue ?? 0
+            let portNumber = (props["PortNumber"] as? NSNumber)?.intValue ?? 0
+            let isConnected = (props["ConnectionActive"] as? Bool) == true
+            let orientationRaw = (props["PlugOrientation"] as? NSNumber)?.intValue
+            let orientation = orientationRaw.flatMap(PlugOrientation.init(rawValue:))
+            let activeTransports = (props["TransportsActive"] as? [String]) ?? []
+            let activeCable = props["ActiveCable"] as? Bool
+            let opticalCable = props["OpticalCable"] as? Bool
+
+            let portKind: HardwarePortKind
+            if rawName.localizedCaseInsensitiveContains("HDMI") || portTypeCode == 6 {
+                portKind = .hdmi
+            } else if rawName.localizedCaseInsensitiveContains("USB-C") || portTypeCode == 2 {
+                portKind = .usbC
+            } else {
+                portKind = .other
+            }
+
+            // Traverse immediate children for CC/SOP', DisplayPort, and USB device names.
+            var emarker: EMarkerCapability?
+            var dpLinkSummary: String?
+            var dpDisplayName: String?
+            var dpActive = false
+            var usbNames: [String] = []
+
+            var childIter: io_iterator_t = 0
+            if IORegistryEntryGetChildIterator(service, kIOServicePlane, &childIter) == KERN_SUCCESS {
+                defer { IOObjectRelease(childIter) }
+                var child = IOIteratorNext(childIter)
+                while child != 0 {
+                    defer { IOObjectRelease(child); child = IOIteratorNext(childIter) }
+                    let childProps = readProperties(of: child) ?? [:]
+                    let childClass = className(of: child)
+
+                    if childClass.contains("DisplayPort") {
+                        let isDPActive = (childProps["Active"] as? Bool) == true
+                        let edidData = (childProps["EDID"] as? Data)
+                            ?? ((childProps["Metadata"] as? [String: Any])?["EDID"] as? Data)
+                        let meta = childProps["Metadata"] as? [String: Any]
+                        let productName = meta?["ProductName"] as? String
+                        let dfpDesc = meta?["DFP Type Description"] as? String
+                        let lanes = (childProps["LaneCount"] as? NSNumber)?.intValue ?? 0
+                        let freqList = childProps["NominalSignalingFrequenciesHz"] as? [NSNumber]
+                        let linkStr = formatDPLink(freqHz: freqList?.first?.doubleValue, lanes: lanes)
+
+                        if isDPActive || edidData != nil {
+                            dpActive = isDPActive
+                            dpLinkSummary = linkStr
+                            dpDisplayName = productName
+                            displayLinks.append(DisplayLinkInfo(
+                                productName: productName,
+                                edidData: edidData,
+                                linkSummary: linkStr,
+                                connectionDescription: dfpDesc ?? (portKind == .hdmi ? "HDMI" : "USB-C DisplayPort")
+                            ))
+                        }
+                    } else if childClass.contains("IOPortTransportStateCC") {
+                        // Look for SOP' (E-Marker) child component.
+                        var ccIter: io_iterator_t = 0
+                        if IORegistryEntryGetChildIterator(child, kIOServicePlane, &ccIter) == KERN_SUCCESS {
+                            defer { IOObjectRelease(ccIter) }
+                            var comp = IOIteratorNext(ccIter)
+                            while comp != 0 {
+                                defer { IOObjectRelease(comp); comp = IOIteratorNext(ccIter) }
+                                if className(of: comp).contains("SOPp"),
+                                   let compProps = readProperties(of: comp)
+                                {
+                                    let meta = compProps["Metadata"] as? [String: Any]
+                                    let vdos = (meta?["VDOs"] as? [Data]) ?? []
+                                    let desc = (compProps["Product Type Description"] as? String)
+                                        ?? (meta?["Product Type Description"] as? String)
+                                        ?? "E-Marker"
+                                    let specRev = (compProps["Specification Revision"] as? NSNumber)?.intValue
+                                    emarker = EMarkerCapability.parse(
+                                        vdos: vdos,
+                                        productTypeDescription: desc,
+                                        specRevision: specRev
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Collect readable USB device product names from USB2/USB3/USB4 transport children.
+                    if let prod = (childProps["USB Product Name"] as? String)
+                        ?? (childProps["Product"] as? String)
+                        ?? ((childProps["Metadata"] as? [String: Any])?["ProductName"] as? String)
+                    {
+                        let trimmed = prod.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty && !usbNames.contains(trimmed) {
+                            usbNames.append(trimmed)
+                        }
+                    }
+                }
+            }
+
+            let upperTransports = Set(activeTransports.map { $0.uppercased() })
+            let dpMode: DisplayPortTransportMode
+            if dpActive || upperTransports.contains("DISPLAYPORT") {
+                if upperTransports.contains("USB4") || upperTransports.contains("THUNDERBOLT") || upperTransports.contains("TBT3") {
+                    dpMode = .usb4Tunnel
+                } else {
+                    dpMode = .dpAltMode
+                }
+            } else {
+                dpMode = .none
+            }
+
+            ports.append(USBCPortInspection(
+                id: "\(rawName)-\(portNumber)",
+                name: rawName,
+                portKind: portKind,
+                portNumber: portNumber,
+                isConnected: isConnected,
+                plugOrientation: orientation,
+                activeTransports: activeTransports,
+                activeCable: activeCable,
+                opticalCable: opticalCable,
+                dpMode: dpMode,
+                dpLinkSummary: dpLinkSummary,
+                dpDisplayName: dpDisplayName,
+                emarker: emarker,
+                connectedDeviceNames: usbNames
+            ))
+        }
+
+        ports.sort { lhs, rhs in
+            if lhs.portKind != rhs.portKind {
+                return lhs.portKind == .usbC && rhs.portKind != .usbC
+            }
+            return lhs.portNumber < rhs.portNumber
+        }
+        return (ports, displayLinks)
+    }
+
+    private func formatDPLink(freqHz: Double?, lanes: Int) -> String? {
+        guard let freqHz, freqHz > 0 else { return nil }
+        let gbps = freqHz / 1_000_000_000.0
+        let standard: String
+        switch gbps {
+        case 19.0...: standard = "UHBR20"
+        case 13.0..<19.0: standard = "UHBR13.5"
+        case 9.5..<13.0: standard = "UHBR10"
+        case 7.5..<9.5: standard = "HBR3"
+        case 5.0..<7.5: standard = "HBR2"
+        case 2.4..<5.0: standard = "HBR"
+        default: standard = "RBR"
+        }
+        return lanes > 0 ? "\(standard) × \(lanes)" : standard
+    }
+
+    // MARK: - Peripheral Batteries (Zero-Root IOKit HID)
+
+    private func readPeripherals(now: Date) -> [PeripheralBatteryItem] {
+        var live: [String: PeripheralBatteryItem] = [:]
+
+        for className in ["AppleDeviceManagementHIDEventService", "IOHIDDevice", "AppleBluetoothHIDKeyboard", "BNBMouseDevice"] {
+            var iterator: io_iterator_t = 0
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(className), &iterator) == KERN_SUCCESS else {
+                continue
+            }
+            defer { IOObjectRelease(iterator) }
+            var service = IOIteratorNext(iterator)
+            while service != 0 {
+                defer { IOObjectRelease(service); service = IOIteratorNext(iterator) }
+                guard let props = readProperties(of: service) else { continue }
+                let transport = (props["Transport"] as? String) ?? ""
+                let product = (props["Product"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let battery = (props["BatteryPercent"] as? NSNumber)?.intValue
+
+                // Only include real external wireless/BT/HID peripherals (skip internal SPU/SPMI/Audio/wakehint stubs).
+                let isWireless = transport.localizedCaseInsensitiveContains("Bluetooth")
+                guard battery != nil || (isWireless && !product.isEmpty) else { continue }
+                guard !product.isEmpty else { continue }
+                if product.localizedCaseInsensitiveContains("wakehint") || product == "BTM" || product == "Headset" {
+                    continue
+                }
+
+                let addr = (props["DeviceAddress"] as? String) ?? ""
+                let vid = (props["VendorID"] as? NSNumber)?.intValue ?? 0
+                let pid = (props["ProductID"] as? NSNumber)?.intValue ?? 0
+                let key = !addr.isEmpty ? addr.lowercased() : "\(product.lowercased())-\(vid)-\(pid)"
+
+                let validPercent: Int? = battery.flatMap { (0...100).contains($0) ? $0 : nil }
+                if let existing = live[key] {
+                    if existing.batteryPercent == nil && validPercent != nil {
+                        live[key] = PeripheralBatteryItem(
+                            id: key,
+                            name: product,
+                            transport: transport.isEmpty ? "HID" : transport,
+                            batteryPercent: validPercent,
+                            isConnected: true,
+                            reportChangedAt: nil,
+                            lastSeenAt: now
+                        )
+                    }
+                } else {
+                    live[key] = PeripheralBatteryItem(
+                        id: key,
+                        name: product,
+                        transport: transport.isEmpty ? "HID" : transport,
+                        batteryPercent: validPercent,
+                        isConnected: true,
+                        reportChangedAt: nil,
+                        lastSeenAt: now
+                    )
+                }
+            }
+        }
+
+        return batteryCache.merge(liveDevices: Array(live.values), now: now)
+    }
+
+    // MARK: - Built-In Honest Power (Single-Snapshot AppleSmartBattery)
+
+    private func readBuiltInPower() -> BuiltInPowerReading {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"), &iterator) == KERN_SUCCESS else {
+            return .unavailableOnDesktop
+        }
+        defer { IOObjectRelease(iterator) }
+        let service = IOIteratorNext(iterator)
+        guard service != 0 else { return .unavailableOnDesktop }
+        defer { IOObjectRelease(service) }
+
+        guard let props = readProperties(of: service) else { return .unavailable }
+        let voltageMV = (props["Voltage"] as? NSNumber)?.intValue ?? 0
+        guard voltageMV > 0 else {
+            // Desktop Macs (Mac mini / Studio / Mac Pro) expose AppleSmartBattery stub with Voltage == 0.
+            return .unavailableOnDesktop
+        }
+
+        let amperageMA = (props["InstantAmperage"] as? NSNumber)?.int64Value
+            ?? (props["Amperage"] as? NSNumber)?.int64Value
+        let adapterDetails = props["AdapterDetails"] as? [String: Any]
+        let adapterWatts = (adapterDetails?["Watts"] as? NSNumber)?.intValue
+
+        guard let amperageMA else { return .unavailable }
+        let signedWatts = Double(voltageMV) * Double(amperageMA) / 1_000_000.0
+        let isCharging = signedWatts > 0.25
+        return .batteryFlow(
+            watts: (abs(signedWatts) * 10.0).rounded() / 10.0,
+            isCharging: isCharging,
+            adapterWatts: (adapterWatts ?? 0) > 0 ? adapterWatts : nil
+        )
+    }
+
+    // MARK: - IOKit Helpers
+
+    private func readProperties(of entry: io_registry_entry_t) -> [String: Any]? {
+        var props: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(entry, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let dict = props?.takeRetainedValue() as? [String: Any]
+        else { return nil }
+        return dict
+    }
+
+    private func className(of entry: io_registry_entry_t) -> String {
+        var buf = [CChar](repeating: 0, count: 128)
+        IOObjectGetClass(entry, &buf)
+        return String(cString: buf)
+    }
+}

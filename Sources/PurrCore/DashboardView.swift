@@ -4,6 +4,7 @@ import SwiftUI
 
 enum DashboardSection: String, CaseIterable, Identifiable {
     case overview
+    case hardware
     case cpu
     case memory
     case network
@@ -16,6 +17,7 @@ enum DashboardSection: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .overview: tr("Обзор")
+        case .hardware: tr("Оборудование")
         case .cpu: tr("Процессор")
         case .memory: tr("Память")
         case .network: tr("Сеть")
@@ -28,6 +30,7 @@ enum DashboardSection: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .overview: "chart.xyaxis.line"
+        case .hardware: "cable.connector.horizontal"
         case .cpu: "cpu"
         case .memory: "memorychip"
         case .network: "arrow.up.arrow.down"
@@ -86,6 +89,18 @@ struct DashboardView: View {
         }
         .frame(minWidth: 880, minHeight: 600)
         .id(appLanguage)
+        .onAppear {
+            if let requested = model.requestedDashboardSection {
+                selection = requested
+                model.requestedDashboardSection = nil
+            }
+        }
+        .onChange(of: model.requestedDashboardSection) { _, newSection in
+            if let newSection {
+                selection = newSection
+                model.requestedDashboardSection = nil
+            }
+        }
     }
 
     private var dashboardToolbar: some View {
@@ -98,16 +113,26 @@ struct DashboardView: View {
                 .fill(Color.primary.opacity(0.12))
                 .frame(width: 1, height: 14)
 
-            Text(activeSection == .usage
-                ? tr("Фактическое время работы без сна и выключений")
-                : tr("История хранится локально 7 дней"))
+            Text(toolbarSubtitle)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
 
             Spacer(minLength: 12)
 
-            if activeSection != .usage {
+            if activeSection == .hardware {
+                Button {
+                    model.refreshHardware(force: true)
+                } label: {
+                    if model.hardwareLoading {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Label(tr("Обновить"), systemImage: "arrow.clockwise")
+                    }
+                }
+                .controlSize(.small)
+                .disabled(model.hardwareLoading)
+            } else if activeSection != .usage {
                 Picker(tr("Период"), selection: $model.selectedRange) {
                     ForEach(HistoryRange.allCases) { range in
                         Text(tr(range.title)).tag(range)
@@ -123,11 +148,24 @@ struct DashboardView: View {
         .frame(height: 50)
     }
 
+    private var toolbarSubtitle: String {
+        switch activeSection {
+        case .hardware:
+            tr("Дисплеи, порты, периферия и питание без root")
+        case .usage:
+            tr("Фактическое время работы без сна и выключений")
+        default:
+            tr("История хранится локально 7 дней")
+        }
+    }
+
     @ViewBuilder
     private func detail(for section: DashboardSection) -> some View {
         switch section {
         case .overview:
             OverviewDashboard(model: model)
+        case .hardware:
+            HardwareDashboard(model: model)
         case .cpu:
             ProcessorDashboard(model: model)
         case .memory:

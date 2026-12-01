@@ -58,6 +58,7 @@ public struct PetImportOptions: Equatable, Sendable {
     public var alignFrames: Bool
     public var flipHorizontally: Bool
     public var skipEmptyTrailingFrames: Bool
+    public var trimOuterMargins: Bool
 
     public init(
         gridPreset: PetGridPreset = .auto,
@@ -68,7 +69,8 @@ public struct PetImportOptions: Equatable, Sendable {
         cellInsetFraction: Double = 0.0,
         alignFrames: Bool = true,
         flipHorizontally: Bool = false,
-        skipEmptyTrailingFrames: Bool = true
+        skipEmptyTrailingFrames: Bool = true,
+        trimOuterMargins: Bool = true
     ) {
         self.gridPreset = gridPreset
         self.customColumns = min(max(customColumns, 1), 12)
@@ -79,6 +81,7 @@ public struct PetImportOptions: Equatable, Sendable {
         self.alignFrames = alignFrames
         self.flipHorizontally = flipHorizontally
         self.skipEmptyTrailingFrames = skipEmptyTrailingFrames
+        self.trimOuterMargins = trimOuterMargins
     }
 }
 
@@ -89,6 +92,9 @@ public struct PetProcessedSprite: @unchecked Sendable {
     public let rows: Int
     public let sourceWasAnimated: Bool
     public let removedBackground: Bool
+    public let detectedSinglePhoto: Bool
+    public let backgroundGuardTriggered: Bool
+    public let removedOverlayImage: CGImage?
 }
 
 public enum PetSpriteProcessor {
@@ -160,6 +166,7 @@ public enum PetSpriteProcessor {
         let rawCells: [CGImage]
         let usedCols: Int
         let usedRows: Int
+        var detectedSinglePhoto = false
 
         if isAnimated && sourceFrames.count >= 2 {
             rawCells = sourceFrames
@@ -169,17 +176,30 @@ public enum PetSpriteProcessor {
             let (cols, rows) = resolveGrid(for: first, options: options)
             usedCols = cols
             usedRows = rows
-            rawCells = try sliceGrid(image: first, columns: cols, rows: rows, insetFraction: options.cellInsetFraction)
+            detectedSinglePhoto = (cols == 1 && rows == 1)
+            let sheetImage: CGImage
+            if cols * rows > 1 && options.trimOuterMargins {
+                sheetImage = trimUniformOuterMargins(for: first, columns: cols, rows: rows) ?? first
+            } else {
+                sheetImage = first
+            }
+            rawCells = try sliceGrid(image: sheetImage, columns: cols, rows: rows, insetFraction: options.cellInsetFraction)
         }
 
         var cleanedCells: [CGImage] = []
         cleanedCells.reserveCapacity(rawCells.count)
         var didRemoveBackground = false
+        var backgroundGuardTriggered = false
+        var removedOverlayImage: CGImage?
 
-        for cell in rawCells {
-            let (cleaned, removed) = removeBackgroundIfNeeded(from: cell, options: options)
-            didRemoveBackground = didRemoveBackground || removed
-            let oriented = options.flipHorizontally ? (flipImageHorizontally(cleaned) ?? cleaned) : cleaned
+        for (index, cell) in rawCells.enumerated() {
+            let result = removeBackgroundIfNeeded(from: cell, options: options)
+            didRemoveBackground = didRemoveBackground || result.removed
+            backgroundGuardTriggered = backgroundGuardTriggered || result.guardTriggered
+            if index == 0, result.removed {
+                removedOverlayImage = makeRemovedOverlay(original: cell, cleaned: result.image)
+            }
+            let oriented = options.flipHorizontally ? (flipImageHorizontally(result.image) ?? result.image) : result.image
             cleanedCells.append(oriented)
         }
 
@@ -198,8 +218,12 @@ public enum PetSpriteProcessor {
             throw PetAnimationError.emptyFrames
         }
 
+        let shouldSynthesizeBounce =
+            options.gridPreset == .singlePhotoAnimated ||
+            (options.gridPreset == .auto && detectedSinglePhoto)
+
         let normalizedFrames: [CGImage]
-        if options.gridPreset == .singlePhotoAnimated, let single = filteredPairs.first {
+        if shouldSynthesizeBounce, let single = filteredPairs.first {
             normalizedFrames = try synthesizeGentleBounceFrames(from: single.0, bounds: single.1)
         } else if options.alignFrames {
             normalizedFrames = try normalizeAlignedFrames(filteredPairs)
@@ -214,7 +238,10 @@ public enum PetSpriteProcessor {
             columns: usedCols,
             rows: usedRows,
             sourceWasAnimated: isAnimated,
-            removedBackground: didRemoveBackground
+            removedBackground: didRemoveBackground,
+            detectedSinglePhoto: detectedSinglePhoto,
+            backgroundGuardTriggered: backgroundGuardTriggered,
+            removedOverlayImage: removedOverlayImage
         )
     }
 
@@ -229,7 +256,7 @@ public enum PetSpriteProcessor {
     }
 
     /// Auto-detects the most likely sprite sheet grid (e.g. 8x1, 4x2, 2x4, 3x2, 3x3, 4x1, 2x2)
-    /// combining aspect ratio priors with gutter projection energy across candidate seam lines.
+    /// or `(1, 1)` when internal seams cut straight across a single continuous portrait/photo.
     public static func detectGrid(for image: CGImage) -> (columns: Int, rows: Int) {
         let width = image.width
         let height = image.height
@@ -257,22 +284,30 @@ public enum PetSpriteProcessor {
 
         var bestCandidate = candidates[0]
         var bestScore = -Double.infinity
+        var bestSeamFG = 1.0
 
         for (cols, rows) in candidates {
             let cellAspect = (Double(width) / Double(cols)) / max(Double(height) / Double(rows), 1)
             // Penalize absurdly thin or tall cells; pets usually live in 0.55...2.2 aspect cells.
             if cellAspect < 0.35 || cellAspect > 3.2 { continue }
 
-            let score = scoreGridCandidate(
+            let result = scoreGridCandidate(
                 mask: mask,
                 columns: cols,
                 rows: rows,
                 cellAspect: cellAspect
             )
-            if score > bestScore {
-                bestScore = score
+            if result.score > bestScore {
+                bestScore = result.score
+                bestSeamFG = result.avgSeamFG
                 bestCandidate = (cols, rows)
             }
+        }
+
+        // If every multi-cell seam slices heavily across foreground pixels (no clear gutters),
+        // treat near-square/portrait/standard photos (ratio < 2.2) as a single photo rather than slicing the pet.
+        if ratio < 2.2 && bestSeamFG > 0.14 {
+            return (1, 1)
         }
         return bestCandidate
     }
@@ -345,25 +380,38 @@ public enum PetSpriteProcessor {
         }
     }
 
+    private struct BackgroundRemovalResult {
+        let image: CGImage
+        let removed: Bool
+        let guardTriggered: Bool
+    }
+
     private static func removeBackgroundIfNeeded(
         from image: CGImage,
         options: PetImportOptions
-    ) -> (CGImage, Bool) {
+    ) -> BackgroundRemovalResult {
         switch options.backgroundMode {
         case .none:
-            return (image, false)
+            return BackgroundRemovalResult(image: image, removed: false, guardTriggered: false)
         case .visionSubject:
             if let masked = applyVisionForegroundMask(to: image) {
-                return (masked, true)
+                return BackgroundRemovalResult(image: masked, removed: true, guardTriggered: false)
             }
             return applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
         case .solidBorder:
             return applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
         case .auto:
             if hasTransparentBorder(image) {
-                return (image, false)
+                return BackgroundRemovalResult(image: image, removed: false, guardTriggered: false)
             }
-            return applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
+            let flood = applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
+            if flood.guardTriggered {
+                // White cat on white blanket / black cat on dark floor: fall back to Vision foreground mask.
+                if let masked = applyVisionForegroundMask(to: image) {
+                    return BackgroundRemovalResult(image: masked, removed: true, guardTriggered: true)
+                }
+            }
+            return flood
         }
     }
 
@@ -385,14 +433,16 @@ public enum PetSpriteProcessor {
 
     /// Removes solid OR 2-color fake-checkerboard backgrounds starting strictly from cell borders,
     /// so white fur or light markings inside the pet silhouette are preserved.
-    private static func applyBorderFloodFill(to image: CGImage, tolerance: Double) -> (CGImage, Bool) {
+    private static func applyBorderFloodFill(to image: CGImage, tolerance: Double) -> BackgroundRemovalResult {
         guard let (initialPixels, width, height) = readRGBA(image), width >= 2, height >= 2 else {
-            return (image, false)
+            return BackgroundRemovalResult(image: image, removed: false, guardTriggered: false)
         }
         var pixels = initialPixels
 
         let palette = dominantBorderPalette(pixels: pixels, width: width, height: height)
-        guard !palette.isEmpty else { return (image, false) }
+        guard !palette.isEmpty else {
+            return BackgroundRemovalResult(image: image, removed: false, guardTriggered: false)
+        }
 
         let maxDist = tolerance * 441.67 // sqrt(255^2 * 3)
         let thresholdSq = Int((maxDist * maxDist).rounded())
@@ -445,9 +495,10 @@ public enum PetSpriteProcessor {
             if y + 1 < height { enqueueIfBackground(x: x, y: y + 1) }
         }
 
-        // Guard: if flood fill would erase >98% of the frame, keep original so we don't wipe an all-white pet.
-        if queue.count > Int(Double(width * height) * 0.985) {
-            return (image, false)
+        // Guard: if flood fill would erase >92% of the frame (e.g. white pet on white blanket leaving only eyes/collar),
+        // keep the original and flag guardTriggered so Auto can fall back to Vision or warn the user.
+        if queue.count > Int(Double(width * height) * 0.92) {
+            return BackgroundRemovalResult(image: image, removed: false, guardTriggered: true)
         }
 
         // Clear background pixels and apply a gentle 1px anti-fringe feather on immediate border neighbors.
@@ -483,9 +534,84 @@ public enum PetSpriteProcessor {
         }
 
         guard let out = makeImage(fromRGBA: pixels, width: width, height: height) else {
-            return (image, false)
+            return BackgroundRemovalResult(image: image, removed: false, guardTriggered: false)
         }
-        return (out, !queue.isEmpty)
+        return BackgroundRemovalResult(image: out, removed: !queue.isEmpty, guardTriggered: false)
+    }
+
+    /// Trims uneven or oversized uniform outer margins from an AI-generated sprite sheet before grid slicing,
+    /// so an extra-wide left/top margin doesn't shift internal cell boundaries across tails or ears.
+    private static func trimUniformOuterMargins(for image: CGImage, columns: Int, rows: Int) -> CGImage? {
+        guard let mask = foregroundMaskGrid(for: image, maxSide: 480) else { return nil }
+        let mw = mask.width
+        let mh = mask.height
+        var minX = mw
+        var maxX = -1
+        var minY = mh
+        var maxY = -1
+
+        for y in 0..<mh {
+            let rowBase = y * mw
+            for x in 0..<mw where mask.data[rowBase + x] == 1 {
+                if x < minX { minX = x }
+                if x > maxX { maxX = x }
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+            }
+        }
+        guard maxX > minX, maxY > minY else { return nil }
+
+        let leftFrac = Double(minX) / Double(mw)
+        let rightFrac = Double(mw - 1 - maxX) / Double(mw)
+        let topFrac = Double(minY) / Double(mh)
+        let bottomFrac = Double(mh - 1 - maxY) / Double(mh)
+
+        let hAsymmetry = abs(leftFrac - rightFrac)
+        let vAsymmetry = abs(topFrac - bottomFrac)
+        let maxOuter = max(max(leftFrac, rightFrac), max(topFrac, bottomFrac))
+
+        // Only trim when margins are genuinely asymmetric (>3.5%) or large (>8%) to leave clean balanced sheets untouched.
+        guard hAsymmetry > 0.035 || vAsymmetry > 0.035 || maxOuter > 0.08 else {
+            return nil
+        }
+
+        let scaleX = Double(image.width) / Double(mw)
+        let scaleY = Double(image.height) / Double(mh)
+        let padX = max(2.0, Double(image.width) / Double(max(columns, 1)) * 0.03)
+        let padY = max(2.0, Double(image.height) / Double(max(rows, 1)) * 0.03)
+
+        let cropX = max(0, Int((Double(minX) * scaleX - padX).rounded(.down)))
+        let cropY = max(0, Int((Double(minY) * scaleY - padY).rounded(.down)))
+        let cropMaxX = min(image.width, Int((Double(maxX + 1) * scaleX + padX).rounded(.up)))
+        let cropMaxY = min(image.height, Int((Double(maxY + 1) * scaleY + padY).rounded(.up)))
+
+        let cropW = cropMaxX - cropX
+        let cropH = cropMaxY - cropY
+        guard cropW >= max(columns * 8, 32), cropH >= max(rows * 8, 16) else { return nil }
+        return image.cropping(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH))
+    }
+
+    /// Creates a diagnostic overlay showing removed background pixels tinted translucent red over the original frame.
+    private static func makeRemovedOverlay(original: CGImage, cleaned: CGImage) -> CGImage? {
+        guard original.width == cleaned.width, original.height == cleaned.height,
+              let (origPixels, w, h) = readRGBA(original),
+              let (cleanPixels, _, _) = readRGBA(cleaned)
+        else { return nil }
+
+        var overlay = origPixels
+        for pos in 0..<(w * h) {
+            let off = pos * 4
+            let origA = origPixels[off + 3]
+            let cleanA = cleanPixels[off + 3]
+            if origA > 24 && cleanA < 24 {
+                // Blend 58% alert red over the removed pixel so the user sees whether fur or blanket was erased.
+                overlay[off] = UInt8(min(255, Int(Double(origPixels[off]) * 0.42 + 235.0 * 0.58)))
+                overlay[off + 1] = UInt8(min(255, Int(Double(origPixels[off + 1]) * 0.42 + 58.0 * 0.58)))
+                overlay[off + 2] = UInt8(min(255, Int(Double(origPixels[off + 2]) * 0.42 + 48.0 * 0.58)))
+                overlay[off + 3] = 255
+            }
+        }
+        return makeImage(fromRGBA: overlay, width: w, height: h)
     }
 
     private static func dominantBorderPalette(pixels: [UInt8], width: Int, height: Int) -> [RGBPixel] {
@@ -771,7 +897,7 @@ public enum PetSpriteProcessor {
         columns: Int,
         rows: Int,
         cellAspect: Double
-    ) -> Double {
+    ) -> (score: Double, avgSeamFG: Double) {
         let w = mask.width
         let h = mask.height
 
@@ -831,7 +957,8 @@ public enum PetSpriteProcessor {
         let aspectScore = 1.0 - min(abs(log(max(cellAspect, 0.1))), 1.0)
         let framePreference = (columns * rows == 8) ? 0.25 : ((columns * rows == 6 || columns * rows == 4) ? 0.12 : 0.0)
 
-        return (1.0 - avgSeamFG) * 3.0 + occupancyRatio * 1.6 + aspectScore * 0.6 + framePreference
+        let totalScore = (1.0 - avgSeamFG) * 3.0 + occupancyRatio * 1.6 + aspectScore * 0.6 + framePreference
+        return (totalScore, avgSeamFG)
     }
 
     private static func readRGBA(_ image: CGImage) -> ([UInt8], Int, Int)? {

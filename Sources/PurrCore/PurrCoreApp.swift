@@ -259,12 +259,18 @@ final class PurrCoreAppDelegate: NSObject, NSApplicationDelegate {
         statusController = StatusItemController(
             model: services.model,
             updater: services.updater,
-            openDashboard: { services.dashboardController.show(model: services.model) },
+            openDashboard: { section, focus in
+                services.dashboardController.show(model: services.model, section: section, hardwareFocus: focus)
+            },
             openSSDHealth: { services.ssdHealthController.show(model: services.model) },
             openSettings: { services.settingsController.show(model: services.model, updater: services.updater) }
         )
 
-        if arguments.contains("--show-dashboard") {
+        if arguments.contains("--show-hardware") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                services.dashboardController.show(model: services.model, section: .hardware)
+            }
+        } else if arguments.contains("--show-dashboard") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 services.dashboardController.show(model: services.model)
             }
@@ -448,7 +454,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     private let popover = NSPopover()
     private let model: AppModel
     private let updater: AppUpdater
-    private let openDashboard: () -> Void
+    private let openDashboard: (DashboardSection, HardwareFocusArea?) -> Void
     private let openSSDHealth: () -> Void
     private let openSettings: () -> Void
     private let catLayer = CALayer()
@@ -466,7 +472,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     init(
         model: AppModel,
         updater: AppUpdater,
-        openDashboard: @escaping () -> Void,
+        openDashboard: @escaping (DashboardSection, HardwareFocusArea?) -> Void,
         openSSDHealth: @escaping () -> Void,
         openSettings: @escaping () -> Void
     ) {
@@ -601,9 +607,13 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
 
         menu.addItem(.separator())
 
-        let historyItem = NSMenuItem(title: tr("История") + "…", action: #selector(openDashboardFromContextMenu), keyEquivalent: "h")
+        let historyItem = NSMenuItem(title: tr("Панель") + "…", action: #selector(openDashboardFromContextMenu), keyEquivalent: "h")
         historyItem.target = self
         menu.addItem(historyItem)
+
+        let hardwareItem = NSMenuItem(title: tr("Оборудование и порты") + "…", action: #selector(openHardwareFromContextMenu), keyEquivalent: "")
+        hardwareItem.target = self
+        menu.addItem(hardwareItem)
 
         let ssdItem = NSMenuItem(title: tr("Здоровье SSD") + "…", action: #selector(openSSDFromContextMenu), keyEquivalent: "")
         ssdItem.target = self
@@ -643,7 +653,11 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func openDashboardFromContextMenu() {
-        openDashboard()
+        openDashboard(.overview, nil)
+    }
+
+    @objc private func openHardwareFromContextMenu() {
+        openDashboard(.hardware, nil)
     }
 
     @objc private func openSSDFromContextMenu() {
@@ -675,9 +689,9 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             rootView: MenuPanel(
                 model: model,
                 updater: updater,
-                onOpenDashboard: { [weak self] in
+                onOpenDashboard: { [weak self] section, focus in
                     self?.closePopover()
-                    self?.openDashboard()
+                    self?.openDashboard(section, focus)
                 },
                 onOpenSSDHealth: { [weak self] in
                     self?.closePopover()

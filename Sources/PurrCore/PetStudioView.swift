@@ -29,6 +29,7 @@ struct PetStudioView: View {
     @State private var previewCPU: Double = 38
     @State private var promptTarget: PetPromptTarget = .anyChat
     @State private var copiedPrompt = false
+    @State private var showRemovedOverlay = false
     @State private var processingTask: Task<Void, Never>?
 
     var body: some View {
@@ -262,6 +263,41 @@ struct PetStudioView: View {
                         .foregroundStyle(.secondary)
 
                     if !sourceWasAnimated {
+                        let isSingleInterpretation =
+                            options.gridPreset == .singlePhotoAnimated ||
+                            options.gridPreset == .singlePhotoStatic ||
+                            (options.gridPreset == .auto && processed?.detectedSinglePhoto == true)
+
+                        HStack(spacing: 4) {
+                            Button {
+                                options.gridPreset = .singlePhotoAnimated
+                            } label: {
+                                Text(tr("Одно фото"))
+                                    .font(.system(size: 11, weight: isSingleInterpretation ? .semibold : .regular))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        isSingleInterpretation ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.04),
+                                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                options.gridPreset = .grid4x2
+                            } label: {
+                                Text(tr("Лист кадров"))
+                                    .font(.system(size: 11, weight: !isSingleInterpretation ? .semibold : .regular))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        !isSingleInterpretation ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.04),
+                                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+
                         Picker(tr("Сетка"), selection: $options.gridPreset) {
                             Text(tr("Авто")).tag(PetGridPreset.auto)
                             Text("4 × 2 (8)").tag(PetGridPreset.grid4x2)
@@ -395,14 +431,22 @@ struct PetStudioView: View {
 
             HStack {
                 Spacer()
-                AnimatedPetView(
-                    cpuPercent: previewCPU,
-                    animationEnabled: true,
-                    isResting: false,
-                    reduceMotion: reduceMotion,
-                    customFrames: previewFrames
-                )
-                .frame(width: 96, height: 48)
+                if showRemovedOverlay, let overlay = processed?.removedOverlayImage {
+                    Image(nsImage: NSImage(cgImage: overlay, size: NSSize(width: overlay.width, height: overlay.height)))
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(height: 64)
+                } else {
+                    AnimatedPetView(
+                        cpuPercent: previewCPU,
+                        animationEnabled: true,
+                        isResting: false,
+                        reduceMotion: reduceMotion,
+                        customFrames: previewFrames
+                    )
+                    .frame(width: 96, height: 48)
+                }
                 Spacer()
             }
             .padding(.vertical, 6)
@@ -410,6 +454,32 @@ struct PetStudioView: View {
             .overlay {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+            }
+
+            if processed?.removedOverlayImage != nil || processed?.backgroundGuardTriggered == true {
+                HStack(spacing: 8) {
+                    if processed?.removedOverlayImage != nil {
+                        Toggle(tr("Что исчезло?"), isOn: $showRemovedOverlay)
+                            .toggleStyle(.checkbox)
+                            .controlSize(.small)
+                            .font(.caption)
+                    }
+                    Spacer()
+                    if options.backgroundMode != .none {
+                        Button(tr("Вернуть фон")) {
+                            options.backgroundMode = .none
+                            showRemovedOverlay = false
+                        }
+                        .controlSize(.mini)
+                    }
+                }
+            }
+
+            if processed?.backgroundGuardTriggered == true {
+                Text(tr("Фон совпал с окрасом — проверь маску или выбери «Vision» / «Не трогать»."))
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack(spacing: 8) {
@@ -526,7 +596,15 @@ struct PetStudioView: View {
                 return
             }
         }
-        errorMessage = tr("В буфере обмена нет изображения. Скопируй картинку из чата ИИ и нажми «Вставить».")
+        let hasWebLinkOrHTML =
+            pasteboard.string(forType: .URL) != nil ||
+            pasteboard.string(forType: .html) != nil ||
+            (pasteboard.string(forType: .string)?.hasPrefix("http") == true)
+        if hasWebLinkOrHTML {
+            errorMessage = tr("В буфере ссылка из браузера, а не картинка. Нажми ПКМ по картинке → «Скопировать изображение» или сохрани файл.")
+        } else {
+            errorMessage = tr("В буфере обмена нет изображения. Скопируй картинку из чата ИИ и нажми «Вставить».")
+        }
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {

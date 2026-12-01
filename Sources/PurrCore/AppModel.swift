@@ -68,6 +68,13 @@ enum AppDefaults {
     }
 }
 
+enum HardwareFocusArea: String, Sendable {
+    case displays
+    case ports
+    case peripherals
+    case power
+}
+
 enum ActiveSurface: Hashable {
     case popover
     case dashboard
@@ -210,6 +217,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var battery: BatterySnapshot?
     @Published private(set) var usageReport = UsageReport.empty
     @Published private(set) var isPetResting = false
+    @Published private(set) var hardware = HardwareSnapshot.empty
+    @Published private(set) var hardwareLoading = false
+    @Published private(set) var diagnosticVerdict: DiagnosticVerdict?
+    @Published var dockBaseline: DockComparisonSnapshot?
+    @Published var haPowerConfig = HomeAssistantPlugConfig()
+    @Published var requestedDashboardSection: DashboardSection?
+    @Published var requestedHardwareFocus: HardwareFocusArea?
 
     var hasInternalBattery: Bool {
         battery != nil
@@ -230,6 +244,8 @@ final class AppModel: ObservableObject {
 
     private let sampler = SystemSampler()
     private let ssdHealthReader = SSDHealthReader()
+    private let hardwareInspector = HardwareInspector()
+    private let haPowerClient = HomeAssistantPowerClient()
     private let usageLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "PurrCore", category: "Usage")
     private let store: HistoryStore?
     private let petPhotoStore: PetPhotoStore?
@@ -240,6 +256,7 @@ final class AppModel: ObservableObject {
     private var historyReloadRevision = 0
     private var monitorTask: Task<Void, Never>?
     private var lastSSDHealthRefresh = Date.distantPast
+    private var lastHardwareRefresh = Date.distantPast
     private var ssdHealthRevision = 0
     private var ssdRefreshPending = false
     private var ssdHealthNeedsRefresh = false
@@ -252,7 +269,12 @@ final class AppModel: ObservableObject {
     private var activeSurfaces: Set<ActiveSurface> = []
     private var forceProcessSampleNextTick = false
     private var idleSince: Date?
+    private var highPressureSince: Date?
+    private var highCPUSince: Date?
     private var smartAlertTracker = SmartAlertTracker()
+
+    private static let dockBaselineDefaultsKey = "purrcore.dockBaseline.v1"
+    private static let haPowerConfigDefaultsKey = "purrcore.haPowerConfig.v1"
 
     private var isProcessSurfaceActive: Bool {
         activeSurfaces.contains(.popover) || activeSurfaces.contains(.dashboard)
@@ -293,10 +315,21 @@ final class AppModel: ObservableObject {
             historyError = tr(error.localizedDescription)
         }
         battery = StorageAndPowerSampler.sampleBattery()
+        if let data = UserDefaults.standard.data(forKey: Self.dockBaselineDefaultsKey),
+           let savedBaseline = try? JSONDecoder().decode(DockComparisonSnapshot.self, from: data)
+        {
+            dockBaseline = savedBaseline
+        }
+        if let data = UserDefaults.standard.data(forKey: Self.haPowerConfigDefaultsKey),
+           let savedHA = try? JSONDecoder().decode(HomeAssistantPlugConfig.self, from: data)
+        {
+            haPowerConfig = savedHA
+        }
         diskObserver = SSDDiskObserver { [weak self] kind in
             self?.handleExternalDiskChange(kind)
         }
         refreshSSDHealth()
+        refreshHardware(force: true)
         start()
     }
 
@@ -312,10 +345,12 @@ final class AppModel: ObservableObject {
             case .dashboard:
                 forceProcessSampleNextTick = true
                 refreshDisplayedHistory()
+                refreshHardware(force: false)
                 Task { await reloadHistory(includeChartHistory: true) }
             case .popover:
                 forceProcessSampleNextTick = true
                 ssd = StorageAndPowerSampler.sampleSSD()
+                refreshHardware(force: false)
                 Task { await reloadHistory(includeChartHistory: false) }
             case .settings:
                 Task { await reloadHistory(includeChartHistory: false) }
@@ -519,9 +554,98 @@ final class AppModel: ObservableObject {
         battery = currentBattery
         usageTracker.resume(at: .now, battery: currentBattery)
         usageLogger.info("System wake: started awake segment")
+        refreshHardware(force: true)
         Task { [weak self] in
             guard let self else { return }
             await self.persistUsage(reload: self.hasVisibleHistorySurface)
+        }
+    }
+
+    func refreshHardware(force: Bool = false) {
+        if !force && Date().timeIntervalSince(lastHardwareRefresh) < 8 {
+            return
+        }
+        guard !hardwareLoading else { return }
+        hardwareLoading = true
+        lastHardwareRefresh = .now
+
+        let inspector = hardwareInspector
+        let config = haPowerConfig
+        let client = haPowerClient
+        let token = config.isConfigured ? HomeAssistantTokenStore.loadToken() : ""
+
+        Task { [weak self] in
+            async let plugReading: HomeAssistantPlugReading? = config.isConfigured
+                ? await client.fetchReading(config: config, token: token)
+                : nil
+            let sampled = await Task.detached(priority: .utility) {
+                inspector.sample(externalPlug: nil)
+            }.value
+            let resolvedPlug = await plugReading
+            let combined = HardwareSnapshot(
+                capturedAt: sampled.capturedAt,
+                displays: sampled.displays,
+                ports: sampled.ports,
+                peripherals: sampled.peripherals,
+                builtInPower: sampled.builtInPower,
+                externalPlug: resolvedPlug
+            )
+            guard let self else { return }
+            self.hardware = combined
+            self.hardwareLoading = false
+            self.updateDiagnosticVerdict(now: combined.capturedAt)
+        }
+    }
+
+    func saveDockBaseline(for display: DisplayInspection) {
+        let baseline = DockComparisonSnapshot(from: display)
+        dockBaseline = baseline
+        if let data = try? JSONEncoder().encode(baseline) {
+            UserDefaults.standard.set(data, forKey: Self.dockBaselineDefaultsKey)
+        }
+    }
+
+    func clearDockBaseline() {
+        dockBaseline = nil
+        UserDefaults.standard.removeObject(forKey: Self.dockBaselineDefaultsKey)
+    }
+
+    func saveHomeAssistantPowerConfig(_ config: HomeAssistantPlugConfig, token: String?) {
+        haPowerConfig = config
+        if let data = try? JSONEncoder().encode(config) {
+            UserDefaults.standard.set(data, forKey: Self.haPowerConfigDefaultsKey)
+        }
+        if let token {
+            HomeAssistantTokenStore.saveToken(token)
+        }
+        refreshHardware(force: true)
+    }
+
+    private func updateDiagnosticVerdict(now: Date) {
+        if snapshot.availability.memory && (snapshot.memory.pressure == .warning || snapshot.memory.pressure == .critical) {
+            if highPressureSince == nil { highPressureSince = now }
+        } else {
+            highPressureSince = nil
+        }
+
+        if snapshot.availability.cpu && snapshot.cpuPercent >= 85.0 {
+            if highCPUSince == nil { highCPUSince = now }
+        } else {
+            highCPUSince = nil
+        }
+
+        let pressureDuration = highPressureSince.map { now.timeIntervalSince($0) } ?? 0
+        let cpuDuration = highCPUSince.map { now.timeIntervalSince($0) } ?? 0
+
+        let next = DiagnosticVerdictEngine.evaluate(
+            snapshot: snapshot,
+            hardware: hardware,
+            sustainedPressureSeconds: pressureDuration,
+            sustainedHighCPUSeconds: cpuDuration,
+            now: now
+        )
+        if diagnosticVerdict != next {
+            diagnosticVerdict = next
         }
     }
 
@@ -693,6 +817,11 @@ final class AppModel: ObservableObject {
 
             let sampled = await sampler.sample(includeProcesses: includeProcesses)
             snapshot = sampled
+            updateDiagnosticVerdict(now: sampled.timestamp)
+
+            if activeSurfaces.contains(.dashboard) && tick > 0 && tick.isMultiple(of: 10) {
+                refreshHardware(force: false)
+            }
 
             // A failed CPU read must not look like an idle machine: keep the current rest state.
             if sampled.availability.cpu {

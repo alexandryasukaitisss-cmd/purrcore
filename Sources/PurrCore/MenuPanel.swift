@@ -12,6 +12,7 @@ struct MenuPanel: View {
 
     @AppStorage(AppDefaults.animationEnabled) private var animationEnabled = true
     @AppStorage(AppDefaults.statusMetric) private var statusMetric = StatusMetric.cpu.rawValue
+    @AppStorage(AppDefaults.appLanguage) private var appLanguage = AppLanguage.system.rawValue
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var manualSortOverride: ProcessHistorySort?
 
@@ -53,6 +54,7 @@ struct MenuPanel: View {
         }
         .frame(width: 404)
         .background(.ultraThinMaterial)
+        .id(appLanguage)
         .onChange(of: statusMetric) { _, _ in
             manualSortOverride = nil
         }

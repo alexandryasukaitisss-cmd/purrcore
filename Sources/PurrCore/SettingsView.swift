@@ -14,17 +14,19 @@ struct SettingsView: View {
     @AppStorage(AppDefaults.detailedProcessInterval) private var detailedProcessInterval = 5
     @AppStorage(AppDefaults.smartAlertsEnabled) private var smartAlertsEnabled = false
     @AppStorage(AppDefaults.autoCheckUpdates) private var autoCheckUpdates = true
+    @AppStorage(AppDefaults.appLanguage) private var appLanguage = AppLanguage.system.rawValue
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var suppressLaunchChange = false
     @State private var launchHint: String?
     @State private var batteryRetentionDays = 0
     @State private var pendingRetention: Int?
     @State private var confirmRetention = false
-    @State private var customPetExpanded = false
-    @State private var copiedCodexPrompt = false
+    @State private var copiedChatPrompt = false
     @State private var copiedBridgeCommand = false
 
-    private let integrationCommand = tr("purrcorectl run --source mempalace --task-id TASK_ID --label \"Название задачи\" -- команда аргументы")
+    private var integrationCommand: String {
+        tr("purrcorectl run --source mempalace --task-id TASK_ID --label \"Название задачи\" -- команда аргументы")
+    }
 
     private var availableMetrics: [StatusMetric] {
         StatusMetric.allCases.filter { metric in
@@ -38,6 +40,12 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section {
+                Picker(tr("Язык интерфейса"), selection: $appLanguage) {
+                    ForEach(AppLanguage.allCases) { lang in
+                        Text(lang.displayTitle).tag(lang.rawValue)
+                    }
+                }
+
                 Toggle(tr("Запускать при входе"), isOn: $launchAtLogin)
                     .accessibilityLabel(tr("Запускать при входе"))
 
@@ -97,82 +105,44 @@ struct SettingsView: View {
                 Toggle(tr("Дремать в простое (при нагрузке CPU < 3%)"), isOn: $restWhenIdle)
                     .disabled(!animationEnabled)
 
-                DisclosureGroup(tr("Свой питомец по фото (через Codex)"), isExpanded: $customPetExpanded) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(tr("Питомец может быть любым: кошка, собака, птица или кто-то ещё. Создай его бегущую анимацию по фото через Codex и импортируй готовые кадры."))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Button {
+                        AppServices.shared.petStudioController.show(model: model)
+                    } label: {
+                        Label(tr("Студия питомца…"), systemImage: "square.grid.2x2")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
 
-                        HStack(spacing: 8) {
-                            if let photo = model.petPhoto {
-                                Image(nsImage: photo)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(width: 40, height: 40)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                    .accessibilityLabel(tr("Фото-референс питомца"))
-                            }
-                            Button(model.petPhoto == nil ? tr("1. Выбрать фото…") : tr("1. Заменить фото…")) {
-                                choosePetPhoto()
-                            }
-                            .controlSize(.small)
-                            .disabled(model.importingPetAsset)
-
-                            if model.importingPetAsset {
-                                ProgressView().controlSize(.small)
-                            }
-                            if model.petPhoto != nil {
-                                Button(tr("Показать фото")) { model.showPetReferenceInFinder() }
-                                    .controlSize(.small)
-                                Button(tr("Убрать фото")) { model.resetPetPhoto() }
-                                    .controlSize(.small)
-                                    .disabled(model.importingPetAsset)
-                            }
-                        }
-
-                        HStack(spacing: 8) {
-                            Button {
-                                copyCodexPrompt()
-                            } label: {
-                                if copiedCodexPrompt {
-                                    Label(tr("2. Задание скопировано"), systemImage: "checkmark")
-                                } else {
-                                    Text(tr("2. Скопировать задание для Codex"))
-                                }
-                            }
-                            .controlSize(.small)
-                            .disabled(model.petPhoto == nil || model.importingPetAsset)
-
-                            Button(model.petAnimation == nil ? tr("3. Импортировать кадры…") : tr("3. Заменить кадры…")) {
-                                choosePetAnimation()
-                            }
-                            .controlSize(.small)
-                            .disabled(model.importingPetAsset)
-
-                            if model.petAnimation != nil {
-                                Button(tr("Вернуть бегущую кошку")) { model.resetPetAnimation() }
-                                    .controlSize(.small)
-                                    .disabled(model.importingPetAsset)
-                            }
-                        }
-
-                        Text(tr("Вставь задание в Codex на этом Mac. Затем выбери готовый PNG: 8 равных кадров в одном горизонтальном ряду, с прозрачным фоном. PurrCore хранит уменьшенную копию фото без метаданных и не отправляет её в интернет."))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-
-                        if let error = model.petPhotoError {
-                            Text(error)
-                                .font(.caption)
-                                .foregroundStyle(.orange)
+                    Button {
+                        copyUniversalChatPrompt()
+                    } label: {
+                        if copiedChatPrompt {
+                            Label(tr("Скопировано"), systemImage: "checkmark")
+                        } else {
+                            Text(tr("Скопировать задание для AI-чата"))
                         }
                     }
-                    .padding(.top, 6)
-                    .padding(.bottom, 2)
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    if model.petAnimation != nil {
+                        Button(tr("Вернуть кошку")) { model.resetPetAnimation() }
+                            .controlSize(.small)
+                            .disabled(model.importingPetAsset)
+                    }
+                }
+
+                if let error = model.petPhotoError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
             } header: {
                 Text(tr("Твой питомец в строке меню"))
             } footer: {
-                Text(tr("При включённом системном «Уменьшении движения» питомец остаётся неподвижным."))
+                Text(tr("В Студии питомца можно перетащить или вставить (⌘V) лист 4×2 / 1×8 из любого AI-чата (ChatGPT, Gemini, Claude…), GIF или обычное фото — PurrCore сам нарежет кадры, уберёт фон и выровняет лапы. При системном «Уменьшении движения» питомец остаётся неподвижным."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.leading)
@@ -284,6 +254,10 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .frame(minWidth: 560, minHeight: 540)
+        .id(appLanguage)
+        .onChange(of: appLanguage) { _, _ in
+            AppServices.shared.refreshLocalizedWindowTitles()
+        }
         .onAppear {
             let current = SMAppService.mainApp.status == .enabled
             if launchAtLogin != current {
@@ -291,9 +265,6 @@ struct SettingsView: View {
                 launchAtLogin = current
             }
             batteryRetentionDays = UserDefaults.standard.integer(forKey: AppDefaults.batteryRetentionDays)
-            if model.petPhoto != nil || model.petAnimation != nil {
-                customPetExpanded = true
-            }
         }
         .onChange(of: restWhenIdle) { _, enabled in
             model.updateRestPreference(enabled: enabled)
@@ -333,14 +304,13 @@ struct SettingsView: View {
         }
     }
 
-    private func copyCodexPrompt() {
-        guard let prompt = model.petGenerationPrompt else { return }
+    private func copyUniversalChatPrompt() {
         NSPasteboard.general.clearContents()
-        if NSPasteboard.general.setString(prompt, forType: .string) {
-            copiedCodexPrompt = true
+        if NSPasteboard.general.setString(model.universalChatPetPrompt, forType: .string) {
+            copiedChatPrompt = true
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(2))
-                copiedCodexPrompt = false
+                copiedChatPrompt = false
             }
         }
     }
@@ -396,32 +366,6 @@ struct SettingsView: View {
             Text(message)
                 .font(.caption)
                 .foregroundStyle(.orange)
-        }
-    }
-
-    private func choosePetPhoto() {
-        let panel = NSOpenPanel()
-        panel.title = tr("Фото твоего питомца")
-        panel.message = tr("Выбери изображение до 20 МБ. Фото не отправляется в интернет.")
-        panel.allowedContentTypes = [.image]
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
-            model.importPetPhoto(from: url)
-        }
-    }
-
-    private func choosePetAnimation() {
-        let panel = NSOpenPanel()
-        panel.title = tr("Бегущая анимация питомца")
-        panel.message = tr("PNG до 20 МБ: 8 кадров в одном горизонтальном ряду, прозрачный фон.")
-        panel.allowedContentTypes = [.png]
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
-            model.importPetAnimation(from: url)
         }
     }
 

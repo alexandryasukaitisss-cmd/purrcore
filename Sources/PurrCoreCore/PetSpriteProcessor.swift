@@ -1,0 +1,878 @@
+import CoreGraphics
+import CoreImage
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+import Vision
+
+public enum PetGridPreset: String, CaseIterable, Identifiable, Sendable {
+    case auto
+    case grid4x2
+    case strip8x1
+    case grid2x4
+    case grid3x2
+    case strip6x1
+    case strip4x1
+    case grid2x2
+    case grid3x3
+    case grid4x4
+    case singlePhotoAnimated
+    case singlePhotoStatic
+    case custom
+
+    public var id: String { rawValue }
+
+    public var fixedDimensions: (columns: Int, rows: Int)? {
+        switch self {
+        case .auto, .custom: nil
+        case .grid4x2: (4, 2)
+        case .strip8x1: (8, 1)
+        case .grid2x4: (2, 4)
+        case .grid3x2: (3, 2)
+        case .strip6x1: (6, 1)
+        case .strip4x1: (4, 1)
+        case .grid2x2: (2, 2)
+        case .grid3x3: (3, 3)
+        case .grid4x4: (4, 4)
+        case .singlePhotoAnimated, .singlePhotoStatic: (1, 1)
+        }
+    }
+}
+
+public enum PetBackgroundRemovalMode: String, CaseIterable, Identifiable, Sendable {
+    case auto
+    case solidBorder
+    case visionSubject
+    case none
+
+    public var id: String { rawValue }
+}
+
+public struct PetImportOptions: Equatable, Sendable {
+    public var gridPreset: PetGridPreset
+    public var customColumns: Int
+    public var customRows: Int
+    public var backgroundMode: PetBackgroundRemovalMode
+    public var backgroundTolerance: Double
+    public var cellInsetFraction: Double
+    public var alignFrames: Bool
+    public var flipHorizontally: Bool
+    public var skipEmptyTrailingFrames: Bool
+
+    public init(
+        gridPreset: PetGridPreset = .auto,
+        customColumns: Int = 4,
+        customRows: Int = 2,
+        backgroundMode: PetBackgroundRemovalMode = .auto,
+        backgroundTolerance: Double = 0.16,
+        cellInsetFraction: Double = 0.0,
+        alignFrames: Bool = true,
+        flipHorizontally: Bool = false,
+        skipEmptyTrailingFrames: Bool = true
+    ) {
+        self.gridPreset = gridPreset
+        self.customColumns = min(max(customColumns, 1), 12)
+        self.customRows = min(max(customRows, 1), 6)
+        self.backgroundMode = backgroundMode
+        self.backgroundTolerance = min(max(backgroundTolerance, 0.03), 0.45)
+        self.cellInsetFraction = min(max(cellInsetFraction, 0.0), 0.22)
+        self.alignFrames = alignFrames
+        self.flipHorizontally = flipHorizontally
+        self.skipEmptyTrailingFrames = skipEmptyTrailingFrames
+    }
+}
+
+public struct PetProcessedSprite: @unchecked Sendable {
+    public let frames: [CGImage]
+    public let stripImage: CGImage
+    public let columns: Int
+    public let rows: Int
+    public let sourceWasAnimated: Bool
+    public let removedBackground: Bool
+}
+
+public enum PetSpriteProcessor {
+    public static let maxImportedFrames = 16
+    public static let maxPixelDimension = 4_096
+    private static let maxComposedStripWidth = 3_072
+    private static let maxCellSide = 384
+
+    public static func loadSourceImage(from url: URL) throws -> (frames: [CGImage], isAnimated: Bool) {
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values.isRegularFile == true, let size = values.fileSize, size <= PetPhotoStore.maximumInputBytes else {
+            throw PetAnimationError.invalidImage
+        }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard data.count <= PetPhotoStore.maximumInputBytes else {
+            throw PetAnimationError.invalidImage
+        }
+        return try loadSourceImage(from: data)
+    }
+
+    public static func loadSourceImage(from data: Data) throws -> (frames: [CGImage], isAnimated: Bool) {
+        guard data.count <= PetPhotoStore.maximumInputBytes,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else {
+            throw PetAnimationError.invalidImage
+        }
+        let count = CGImageSourceGetCount(source)
+        guard count >= 1 else { throw PetAnimationError.invalidImage }
+
+        if count > 1 {
+            let indices = evenlySpacedIndices(total: count, limit: maxImportedFrames)
+            var extracted: [CGImage] = []
+            extracted.reserveCapacity(indices.count)
+            for idx in indices {
+                if let image = decodeFrame(from: source, at: idx, maxPixelSize: 1_024) {
+                    extracted.append(image)
+                }
+            }
+            if extracted.count >= 2 {
+                return (extracted, true)
+            }
+        }
+
+        guard let single = decodeFrame(from: source, at: 0, maxPixelSize: maxPixelDimension),
+              single.width >= 32, single.height >= 16
+        else {
+            throw PetAnimationError.invalidImage
+        }
+        return ([single], false)
+    }
+
+    public static func process(url: URL, options: PetImportOptions = PetImportOptions()) throws -> PetProcessedSprite {
+        let loaded = try loadSourceImage(from: url)
+        return try process(sourceFrames: loaded.frames, isAnimated: loaded.isAnimated, options: options)
+    }
+
+    public static func process(data: Data, options: PetImportOptions = PetImportOptions()) throws -> PetProcessedSprite {
+        let loaded = try loadSourceImage(from: data)
+        return try process(sourceFrames: loaded.frames, isAnimated: loaded.isAnimated, options: options)
+    }
+
+    public static func process(
+        sourceFrames: [CGImage],
+        isAnimated: Bool,
+        options: PetImportOptions = PetImportOptions()
+    ) throws -> PetProcessedSprite {
+        guard let first = sourceFrames.first else { throw PetAnimationError.invalidImage }
+
+        let rawCells: [CGImage]
+        let usedCols: Int
+        let usedRows: Int
+
+        if isAnimated && sourceFrames.count >= 2 {
+            rawCells = sourceFrames
+            usedCols = sourceFrames.count
+            usedRows = 1
+        } else {
+            let (cols, rows) = resolveGrid(for: first, options: options)
+            usedCols = cols
+            usedRows = rows
+            rawCells = try sliceGrid(image: first, columns: cols, rows: rows, insetFraction: options.cellInsetFraction)
+        }
+
+        var cleanedCells: [CGImage] = []
+        cleanedCells.reserveCapacity(rawCells.count)
+        var didRemoveBackground = false
+
+        for cell in rawCells {
+            let (cleaned, removed) = removeBackgroundIfNeeded(from: cell, options: options)
+            didRemoveBackground = didRemoveBackground || removed
+            let oriented = options.flipHorizontally ? (flipImageHorizontally(cleaned) ?? cleaned) : cleaned
+            cleanedCells.append(oriented)
+        }
+
+        let boxes = cleanedCells.map(opaqueBounds(in:))
+        var filteredPairs: [(CGImage, CGRect)] = []
+        for (idx, cell) in cleanedCells.enumerated() {
+            let box = boxes[idx]
+            if !box.isNull && box.width >= 2 && box.height >= 2 {
+                filteredPairs.append((cell, box))
+            } else if !options.skipEmptyTrailingFrames {
+                throw PetAnimationError.emptyFrames
+            }
+        }
+
+        if filteredPairs.isEmpty {
+            throw PetAnimationError.emptyFrames
+        }
+
+        let normalizedFrames: [CGImage]
+        if options.gridPreset == .singlePhotoAnimated, let single = filteredPairs.first {
+            normalizedFrames = try synthesizeGentleBounceFrames(from: single.0, bounds: single.1)
+        } else if options.alignFrames {
+            normalizedFrames = try normalizeAlignedFrames(filteredPairs)
+        } else {
+            normalizedFrames = try normalizeSharedCropFrames(filteredPairs)
+        }
+
+        let strip = try composeHorizontalStrip(from: normalizedFrames)
+        return PetProcessedSprite(
+            frames: normalizedFrames,
+            stripImage: strip,
+            columns: usedCols,
+            rows: usedRows,
+            sourceWasAnimated: isAnimated,
+            removedBackground: didRemoveBackground
+        )
+    }
+
+    public static func resolveGrid(for image: CGImage, options: PetImportOptions) -> (columns: Int, rows: Int) {
+        if let fixed = options.gridPreset.fixedDimensions {
+            return fixed
+        }
+        if options.gridPreset == .custom {
+            return (min(max(options.customColumns, 1), 12), min(max(options.customRows, 1), 6))
+        }
+        return detectGrid(for: image)
+    }
+
+    /// Auto-detects the most likely sprite sheet grid (e.g. 8x1, 4x2, 2x4, 3x2, 3x3, 4x1, 2x2)
+    /// combining aspect ratio priors with gutter projection energy across candidate seam lines.
+    public static func detectGrid(for image: CGImage) -> (columns: Int, rows: Int) {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return (8, 1) }
+
+        let ratio = Double(width) / Double(height)
+        if ratio >= 5.6 {
+            return (8, 1)
+        }
+
+        let candidates: [(Int, Int)]
+        if ratio >= 3.4 {
+            candidates = [(8, 1), (6, 1), (4, 1), (4, 2)]
+        } else if ratio >= 1.55 {
+            candidates = [(4, 2), (3, 2), (4, 1), (2, 1)]
+        } else if ratio >= 0.72 {
+            candidates = [(2, 2), (3, 3), (4, 4), (4, 2), (2, 4)]
+        } else {
+            candidates = [(2, 4), (2, 3), (1, 4), (1, 8)]
+        }
+
+        guard let mask = foregroundMaskGrid(for: image, maxSide: 320) else {
+            return candidates.first ?? (4, 2)
+        }
+
+        var bestCandidate = candidates[0]
+        var bestScore = -Double.infinity
+
+        for (cols, rows) in candidates {
+            let cellAspect = (Double(width) / Double(cols)) / max(Double(height) / Double(rows), 1)
+            // Penalize absurdly thin or tall cells; pets usually live in 0.55...2.2 aspect cells.
+            if cellAspect < 0.35 || cellAspect > 3.2 { continue }
+
+            let score = scoreGridCandidate(
+                mask: mask,
+                columns: cols,
+                rows: rows,
+                cellAspect: cellAspect
+            )
+            if score > bestScore {
+                bestScore = score
+                bestCandidate = (cols, rows)
+            }
+        }
+        return bestCandidate
+    }
+
+    // MARK: - Private Image Processing Helpers
+
+    private static func decodeFrame(from source: CGImageSource, at index: Int, maxPixelSize: Int) -> CGImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary)
+    }
+
+    private static func evenlySpacedIndices(total: Int, limit: Int) -> [Int] {
+        guard total > limit else { return Array(0..<total) }
+        return (0..<limit).map { i in
+            min(total - 1, Int((Double(i) * Double(total - 1) / Double(max(limit - 1, 1))).rounded()))
+        }
+    }
+
+    private static func sliceGrid(
+        image: CGImage,
+        columns: Int,
+        rows: Int,
+        insetFraction: Double
+    ) throws -> [CGImage] {
+        guard columns >= 1, rows >= 1 else { throw PetAnimationError.invalidImage }
+        var result: [CGImage] = []
+        result.reserveCapacity(columns * rows)
+        for row in 0..<rows {
+            let y0 = row * image.height / rows
+            let y1 = (row + 1) * image.height / rows
+            let cellH = y1 - y0
+            let insetY = Int((Double(cellH) * insetFraction).rounded())
+            for col in 0..<columns {
+                let x0 = col * image.width / columns
+                let x1 = (col + 1) * image.width / columns
+                let cellW = x1 - x0
+                let insetX = Int((Double(cellW) * insetFraction).rounded())
+
+                let cropRect = CGRect(
+                    x: x0 + insetX,
+                    y: y0 + insetY,
+                    width: max(1, cellW - insetX * 2),
+                    height: max(1, cellH - insetY * 2)
+                ).intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+
+                guard !cropRect.isNull, let cell = image.cropping(to: cropRect) else {
+                    throw PetAnimationError.invalidImage
+                }
+                result.append(cell)
+            }
+        }
+        return result
+    }
+
+    private struct RGBPixel: Equatable {
+        let r: Int
+        let g: Int
+        let b: Int
+
+        func distanceSq(to other: RGBPixel) -> Int {
+            let dr = r - other.r
+            let dg = g - other.g
+            let db = b - other.b
+            return dr * dr + dg * dg + db * db
+        }
+    }
+
+    private static func removeBackgroundIfNeeded(
+        from image: CGImage,
+        options: PetImportOptions
+    ) -> (CGImage, Bool) {
+        switch options.backgroundMode {
+        case .none:
+            return (image, false)
+        case .visionSubject:
+            if let masked = applyVisionForegroundMask(to: image) {
+                return (masked, true)
+            }
+            return applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
+        case .solidBorder:
+            return applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
+        case .auto:
+            if hasTransparentBorder(image) {
+                return (image, false)
+            }
+            return applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
+        }
+    }
+
+    private static func hasTransparentBorder(_ image: CGImage) -> Bool {
+        guard let (buffer, width, height) = readRGBA(image) else { return false }
+        let samplePositions = [
+            (0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1),
+            (width / 2, 0), (width / 2, height - 1), (0, height / 2), (width - 1, height / 2)
+        ]
+        var transparentCount = 0
+        for (x, y) in samplePositions {
+            let idx = (y * width + x) * 4
+            if buffer[idx + 3] < 24 {
+                transparentCount += 1
+            }
+        }
+        return transparentCount >= 4
+    }
+
+    /// Removes solid OR 2-color fake-checkerboard backgrounds starting strictly from cell borders,
+    /// so white fur or light markings inside the pet silhouette are preserved.
+    private static func applyBorderFloodFill(to image: CGImage, tolerance: Double) -> (CGImage, Bool) {
+        guard let (initialPixels, width, height) = readRGBA(image), width >= 2, height >= 2 else {
+            return (image, false)
+        }
+        var pixels = initialPixels
+
+        let palette = dominantBorderPalette(pixels: pixels, width: width, height: height)
+        guard !palette.isEmpty else { return (image, false) }
+
+        let maxDist = tolerance * 441.67 // sqrt(255^2 * 3)
+        let thresholdSq = Int((maxDist * maxDist).rounded())
+        let featherThresholdSq = Int(((maxDist * 1.45) * (maxDist * 1.45)).rounded())
+
+        func matches(_ r: Int, _ g: Int, _ b: Int, _ a: Int, limitSq: Int) -> Bool {
+            if a < 16 { return true }
+            let p = RGBPixel(r: r, g: g, b: b)
+            for bg in palette {
+                if p.distanceSq(to: bg) <= limitSq { return true }
+            }
+            return false
+        }
+
+        var visited = [UInt8](repeating: 0, count: width * height)
+        var removed = [UInt8](repeating: 0, count: width * height)
+        var queue = [Int]()
+        queue.reserveCapacity((width + height) * 4)
+
+        func enqueueIfBackground(x: Int, y: Int) {
+            let pos = y * width + x
+            guard visited[pos] == 0 else { return }
+            let off = pos * 4
+            if matches(Int(pixels[off]), Int(pixels[off + 1]), Int(pixels[off + 2]), Int(pixels[off + 3]), limitSq: thresholdSq) {
+                visited[pos] = 1
+                removed[pos] = 1
+                queue.append(pos)
+            }
+        }
+
+        for x in 0..<width {
+            enqueueIfBackground(x: x, y: 0)
+            enqueueIfBackground(x: x, y: height - 1)
+        }
+        for y in 0..<height {
+            enqueueIfBackground(x: 0, y: y)
+            enqueueIfBackground(x: width - 1, y: y)
+        }
+
+        var head = 0
+        while head < queue.count {
+            let pos = queue[head]
+            head += 1
+            let x = pos % width
+            let y = pos / width
+
+            if x > 0 { enqueueIfBackground(x: x - 1, y: y) }
+            if x + 1 < width { enqueueIfBackground(x: x + 1, y: y) }
+            if y > 0 { enqueueIfBackground(x: x, y: y - 1) }
+            if y + 1 < height { enqueueIfBackground(x: x, y: y + 1) }
+        }
+
+        // Guard: if flood fill would erase >98% of the frame, keep original so we don't wipe an all-white pet.
+        if queue.count > Int(Double(width * height) * 0.985) {
+            return (image, false)
+        }
+
+        // Clear background pixels and apply a gentle 1px anti-fringe feather on immediate border neighbors.
+        for pos in 0..<(width * height) {
+            let off = pos * 4
+            if removed[pos] == 1 {
+                pixels[off] = 0
+                pixels[off + 1] = 0
+                pixels[off + 2] = 0
+                pixels[off + 3] = 0
+            }
+        }
+
+        for y in 0..<height {
+            for x in 0..<width {
+                let pos = y * width + x
+                guard removed[pos] == 0 else { continue }
+                let touchesRemoved =
+                    (x > 0 && removed[pos - 1] == 1) ||
+                    (x + 1 < width && removed[pos + 1] == 1) ||
+                    (y > 0 && removed[pos - width] == 1) ||
+                    (y + 1 < height && removed[pos + width] == 1)
+                guard touchesRemoved else { continue }
+                let off = pos * 4
+                let p = RGBPixel(r: Int(pixels[off]), g: Int(pixels[off + 1]), b: Int(pixels[off + 2]))
+                let minDistSq = palette.map { p.distanceSq(to: $0) }.min() ?? Int.max
+                if minDistSq <= featherThresholdSq {
+                    let ratio = max(0, min(1, Double(minDistSq - thresholdSq) / Double(max(featherThresholdSq - thresholdSq, 1))))
+                    let newAlpha = UInt8((Double(pixels[off + 3]) * ratio * 0.7).rounded())
+                    pixels[off + 3] = newAlpha
+                }
+            }
+        }
+
+        guard let out = makeImage(fromRGBA: pixels, width: width, height: height) else {
+            return (image, false)
+        }
+        return (out, !queue.isEmpty)
+    }
+
+    private static func dominantBorderPalette(pixels: [UInt8], width: Int, height: Int) -> [RGBPixel] {
+        var buckets: [Int: (count: Int, rSum: Int, gSum: Int, bSum: Int)] = [:]
+        let stepX = max(1, width / 40)
+        let stepY = max(1, height / 40)
+
+        func add(x: Int, y: Int) {
+            let off = (y * width + x) * 4
+            guard pixels[off + 3] >= 24 else { return }
+            let r = Int(pixels[off])
+            let g = Int(pixels[off + 1])
+            let b = Int(pixels[off + 2])
+            let key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
+            var entry = buckets[key] ?? (0, 0, 0, 0)
+            entry.count += 1
+            entry.rSum += r
+            entry.gSum += g
+            entry.bSum += b
+            buckets[key] = entry
+        }
+
+        for x in stride(from: 0, to: width, by: stepX) {
+            add(x: x, y: 0)
+            add(x: x, y: height - 1)
+        }
+        for y in stride(from: 0, to: height, by: stepY) {
+            add(x: 0, y: y)
+            add(x: width - 1, y: y)
+        }
+
+        let sorted = buckets.values.sorted { $0.count > $1.count }
+        guard let primary = sorted.first, primary.count > 0 else { return [] }
+        let c1 = RGBPixel(r: primary.rSum / primary.count, g: primary.gSum / primary.count, b: primary.bSum / primary.count)
+        var result = [c1]
+
+        // Detect fake Photoshop transparency checkerboard (two neutral border colors with substantial share).
+        if let secondary = sorted.dropFirst().first(where: { entry in
+            let c2 = RGBPixel(r: entry.rSum / entry.count, g: entry.gSum / entry.count, b: entry.bSum / entry.count)
+            let isNeutral1 = max(abs(c1.r - c1.g), abs(c1.g - c1.b)) <= 20
+            let isNeutral2 = max(abs(c2.r - c2.g), abs(c2.g - c2.b)) <= 20
+            return entry.count >= max(4, primary.count / 3) && isNeutral1 && isNeutral2 && c1.distanceSq(to: c2) >= 256
+        }) {
+            result.append(
+                RGBPixel(
+                    r: secondary.rSum / secondary.count,
+                    g: secondary.gSum / secondary.count,
+                    b: secondary.bSum / secondary.count
+                )
+            )
+        }
+        return result
+    }
+
+    private static func applyVisionForegroundMask(to image: CGImage) -> CGImage? {
+        let request = VNGenerateForegroundInstanceMaskRequest()
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        do {
+            try handler.perform([request])
+            guard let observation = request.results?.first else { return nil }
+            let maskedBuffer = try observation.generateMaskedImage(
+                ofInstances: observation.allInstances,
+                from: handler,
+                croppedToInstancesExtent: false
+            )
+            let ciImage = CIImage(cvPixelBuffer: maskedBuffer)
+            let context = CIContext(options: [.useSoftwareRenderer: false])
+            return context.createCGImage(ciImage, from: ciImage.extent)
+        } catch {
+            return nil
+        }
+    }
+
+    private static func flipImageHorizontally(_ image: CGImage) -> CGImage? {
+        guard let context = CGContext(
+            data: nil,
+            width: image.width,
+            height: image.height,
+            bitsPerComponent: 8,
+            bytesPerRow: image.width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else { return nil }
+        context.translateBy(x: CGFloat(image.width), y: 0)
+        context.scaleBy(x: -1, y: 1)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return context.makeImage()
+    }
+
+    private static func opaqueBounds(in image: CGImage) -> CGRect {
+        guard let (pixels, width, height) = readRGBA(image) else { return .null }
+        var left = width, top = height, right = -1, bottom = -1
+        var softLeft = width, softTop = height, softRight = -1, softBottom = -1
+
+        for y in 0..<height {
+            let rowOff = y * width * 4
+            for x in 0..<width {
+                let alpha = pixels[rowOff + x * 4 + 3]
+                if alpha > 0 {
+                    softLeft = min(softLeft, x); softRight = max(softRight, x)
+                    softTop = min(softTop, y); softBottom = max(softBottom, y)
+                    if alpha > 12 {
+                        left = min(left, x); right = max(right, x)
+                        top = min(top, y); bottom = max(bottom, y)
+                    }
+                }
+            }
+        }
+        if right >= left, bottom >= top {
+            return CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1)
+        }
+        if softRight >= softLeft, softBottom >= softTop {
+            return CGRect(x: softLeft, y: softTop, width: softRight - softLeft + 1, height: softBottom - softTop + 1)
+        }
+        return .null
+    }
+
+    /// Synthesizes a smooth 8-frame gentle running/bouncing motion from a single cutout pet photo
+    /// so any user can add their pet in 10 seconds with zero external AI tools.
+    private static func synthesizeGentleBounceFrames(from frame: CGImage, bounds: CGRect) throws -> [CGImage] {
+        guard let cropped = frame.cropping(to: bounds) else { throw PetAnimationError.invalidImage }
+        let baseW = max(1, cropped.width)
+        let baseH = max(1, cropped.height)
+        let scale = min(1.0, Double(maxCellSide - 24) / Double(max(baseW, baseH)))
+        let drawW = max(1, Double(baseW) * scale)
+        let drawH = max(1, Double(baseH) * scale)
+        let padX = max(8, Int((drawW * 0.14).rounded()))
+        let padY = max(8, Int((drawH * 0.22).rounded()))
+        let outW = max(16, Int(drawW.rounded()) + padX * 2)
+        let outH = max(16, Int(drawH.rounded()) + padY)
+
+        // 8-phase gentle hop + tilt cycle (honestly labeled as gentle motion from single photo).
+        let offsetsY: [CGFloat] = [0.0, 0.35, 0.85, 1.0, 0.7, 0.25, 0.0, 0.08]
+        let tiltsDeg: [CGFloat] = [-2.5, 1.5, 4.5, 2.0, -1.5, -4.0, -2.5, -1.0]
+        let maxHop = CGFloat(max(2, Int((drawH * 0.14).rounded())))
+
+        return try (0..<8).map { idx in
+            guard let ctx = CGContext(
+                data: nil,
+                width: outW,
+                height: outH,
+                bitsPerComponent: 8,
+                bytesPerRow: outW * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            ) else { throw PetAnimationError.invalidImage }
+            ctx.interpolationQuality = .high
+            let cx = CGFloat(outW) / 2
+            let cy = CGFloat(drawH) / 2 + offsetsY[idx] * maxHop
+            ctx.translateBy(x: cx, y: cy)
+            ctx.rotate(by: tiltsDeg[idx] * .pi / 180.0)
+            ctx.draw(cropped, in: CGRect(x: -CGFloat(drawW) / 2, y: -CGFloat(drawH) / 2, width: CGFloat(drawW), height: CGFloat(drawH)))
+            guard let img = ctx.makeImage() else { throw PetAnimationError.invalidImage }
+            return img
+        }
+    }
+
+    /// Stabilizes each frame onto a shared canvas: bottom-aligned paw baseline + centered horizontally,
+    /// preserving the pet's exact relative scale across all frames.
+    private static func normalizeAlignedFrames(_ pairs: [(CGImage, CGRect)]) throws -> [CGImage] {
+        let maxW = max(1, Int(pairs.map(\.1.width).max()?.rounded(.up) ?? 1))
+        let maxH = max(1, Int(pairs.map(\.1.height).max()?.rounded(.up) ?? 1))
+        let scale = min(1.0, Double(maxCellSide) / Double(max(maxW, maxH)))
+        let outW = max(1, Int((Double(maxW) * scale).rounded()))
+        let outH = max(1, Int((Double(maxH) * scale).rounded()))
+
+        return try pairs.map { frame, box in
+            guard let cropped = frame.cropping(to: box),
+                  let context = CGContext(
+                    data: nil,
+                    width: outW,
+                    height: outH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: outW * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                  )
+            else { throw PetAnimationError.invalidImage }
+            context.interpolationQuality = .high
+            let drawW = CGFloat(cropped.width) * CGFloat(scale)
+            let drawH = CGFloat(cropped.height) * CGFloat(scale)
+            // CoreGraphics origin is bottom-left: y = 0 anchors paws cleanly to the floor line.
+            let drawX = (CGFloat(outW) - drawW) / 2
+            context.draw(cropped, in: CGRect(x: drawX, y: 0, width: drawW, height: drawH))
+            guard let out = context.makeImage() else { throw PetAnimationError.invalidImage }
+            return out
+        }
+    }
+
+    /// Preserves original relative placement inside each cell (shared union crop across all frames).
+    private static func normalizeSharedCropFrames(_ pairs: [(CGImage, CGRect)]) throws -> [CGImage] {
+        var unionBox = CGRect.null
+        for (_, box) in pairs {
+            unionBox = unionBox.union(box)
+        }
+        guard !unionBox.isNull, unionBox.width >= 1, unionBox.height >= 1 else {
+            throw PetAnimationError.emptyFrames
+        }
+        return try pairs.map { frame, _ in
+            let frameRect = CGRect(x: 0, y: 0, width: frame.width, height: frame.height)
+            let safe = unionBox.intersection(frameRect)
+            guard !safe.isNull, safe.width >= 1, safe.height >= 1,
+                  let cropped = frame.cropping(to: safe)
+            else { throw PetAnimationError.invalidImage }
+            return cropped
+        }
+    }
+
+    private static func composeHorizontalStrip(from frames: [CGImage]) throws -> CGImage {
+        guard let first = frames.first, !frames.isEmpty else { throw PetAnimationError.emptyFrames }
+        let rawCellW = first.width
+        let rawCellH = first.height
+        let maxAllowedCellW = max(16, maxComposedStripWidth / frames.count)
+        let scale = min(1.0, Double(maxAllowedCellW) / Double(max(rawCellW, 1)))
+        let cellW = max(1, Int((Double(rawCellW) * scale).rounded()))
+        let cellH = max(1, Int((Double(rawCellH) * scale).rounded()))
+        let stripW = cellW * frames.count
+
+        guard let context = CGContext(
+            data: nil,
+            width: stripW,
+            height: cellH,
+            bitsPerComponent: 8,
+            bytesPerRow: stripW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else { throw PetAnimationError.invalidImage }
+        context.interpolationQuality = .high
+        for (idx, frame) in frames.enumerated() {
+            context.draw(frame, in: CGRect(x: idx * cellW, y: 0, width: cellW, height: cellH))
+        }
+        guard let strip = context.makeImage() else { throw PetAnimationError.invalidImage }
+        return strip
+    }
+
+    // MARK: - Grid Auto-Detection Helpers
+
+    private struct ForegroundMask {
+        let width: Int
+        let height: Int
+        let data: [UInt8] // 1 = foreground, 0 = background
+    }
+
+    private static func foregroundMaskGrid(for image: CGImage, maxSide: Int) -> ForegroundMask? {
+        let scale = min(1.0, Double(maxSide) / Double(max(image.width, image.height)))
+        let w = max(16, Int((Double(image.width) * scale).rounded()))
+        let h = max(16, Int((Double(image.height) * scale).rounded()))
+        guard let ctx = CGContext(
+            data: nil, width: w, height: h,
+            bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ), let ptr = ctx.data else { return nil }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let pixels = Array(UnsafeBufferPointer(start: ptr.assumingMemoryBound(to: UInt8.self), count: w * h * 4))
+
+        let hasAlphaBorder: Bool = {
+            let pts = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
+            return pts.filter { pixels[($0.1 * w + $0.0) * 4 + 3] < 24 }.count >= 2
+        }()
+
+        let palette = hasAlphaBorder ? [] : dominantBorderPalette(pixels: pixels, width: w, height: h)
+        let thresholdSq = 45 * 45
+        var mask = [UInt8](repeating: 0, count: w * h)
+
+        for i in 0..<(w * h) {
+            let off = i * 4
+            let a = Int(pixels[off + 3])
+            if a < 20 { continue }
+            if hasAlphaBorder {
+                mask[i] = 1
+            } else {
+                let p = RGBPixel(r: Int(pixels[off]), g: Int(pixels[off + 1]), b: Int(pixels[off + 2]))
+                let isBG = palette.contains { p.distanceSq(to: $0) <= thresholdSq }
+                mask[i] = isBG ? 0 : 1
+            }
+        }
+        return ForegroundMask(width: w, height: h, data: mask)
+    }
+
+    private static func scoreGridCandidate(
+        mask: ForegroundMask,
+        columns: Int,
+        rows: Int,
+        cellAspect: Double
+    ) -> Double {
+        let w = mask.width
+        let h = mask.height
+
+        // Measure how clean (background-dominated) the internal seam lines are.
+        var seamPenalty = 0.0
+        var seamSamples = 0
+
+        if columns > 1 {
+            for c in 1..<columns {
+                let seamX = c * w / columns
+                for dx in -1...1 {
+                    let x = min(max(seamX + dx, 0), w - 1)
+                    var fg = 0
+                    for y in 0..<h { fg += Int(mask.data[y * w + x]) }
+                    seamPenalty += Double(fg) / Double(h)
+                    seamSamples += 1
+                }
+            }
+        }
+        if rows > 1 {
+            for r in 1..<rows {
+                let seamY = r * h / rows
+                for dy in -1...1 {
+                    let y = min(max(seamY + dy, 0), h - 1)
+                    var fg = 0
+                    for x in 0..<w { fg += Int(mask.data[y * w + x]) }
+                    seamPenalty += Double(fg) / Double(w)
+                    seamSamples += 1
+                }
+            }
+        }
+        let avgSeamFG = seamSamples > 0 ? seamPenalty / Double(seamSamples) : 0
+
+        // Measure how many cells actually contain a pet silhouette (balanced occupancy).
+        var cellDensities: [Double] = []
+        for r in 0..<rows {
+            let y0 = r * h / rows
+            let y1 = (r + 1) * h / rows
+            for c in 0..<columns {
+                let x0 = c * w / columns
+                let x1 = (c + 1) * w / columns
+                var fg = 0
+                let area = max(1, (x1 - x0) * (y1 - y0))
+                for y in y0..<y1 {
+                    let rowBase = y * w
+                    for x in x0..<x1 {
+                        fg += Int(mask.data[rowBase + x])
+                    }
+                }
+                cellDensities.append(Double(fg) / Double(area))
+            }
+        }
+        let populated = cellDensities.filter { $0 >= 0.015 }.count
+        let occupancyRatio = Double(populated) / Double(max(columns * rows, 1))
+
+        // Prefer ~square-to-2:1 cells and 4..8 frame counts typical of running animations.
+        let aspectScore = 1.0 - min(abs(log(max(cellAspect, 0.1))), 1.0)
+        let framePreference = (columns * rows == 8) ? 0.25 : ((columns * rows == 6 || columns * rows == 4) ? 0.12 : 0.0)
+
+        return (1.0 - avgSeamFG) * 3.0 + occupancyRatio * 1.6 + aspectScore * 0.6 + framePreference
+    }
+
+    private static func readRGBA(_ image: CGImage) -> ([UInt8], Int, Int)? {
+        let w = image.width
+        let h = image.height
+        guard w > 0, h > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: w * h * 4)
+        let success = buffer.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(
+                    data: base,
+                    width: w,
+                    height: h,
+                    bitsPerComponent: 8,
+                    bytesPerRow: w * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                  )
+            else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard success else { return nil }
+        return (buffer, w, h)
+    }
+
+    private static func makeImage(fromRGBA pixels: [UInt8], width: Int, height: Int) -> CGImage? {
+        let data = Data(pixels)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+}

@@ -154,6 +154,7 @@ struct SSDHealthSummary: View {
 
 struct SSDHealthView: View {
     @ObservedObject var model: AppModel
+    @AppStorage(AppDefaults.appLanguage) private var appLanguage = AppLanguage.system.rawValue
     @State private var selectedDiskID = "system"
 
     private var externalDisk: ExternalSSDHealthReport? {
@@ -254,6 +255,7 @@ struct SSDHealthView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .frame(minWidth: 500, minHeight: 430)
+        .id(appLanguage)
         .onAppear { model.refreshSSDHealthIfStale(threshold: 15) }
     }
 

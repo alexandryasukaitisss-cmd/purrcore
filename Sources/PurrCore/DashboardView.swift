@@ -54,6 +54,7 @@ private enum ProcessScope: String, CaseIterable, Identifiable {
 
 struct DashboardView: View {
     @ObservedObject var model: AppModel
+    @AppStorage(AppDefaults.appLanguage) private var appLanguage = AppLanguage.system.rawValue
     @State private var selection: DashboardSection?
 
     init(model: AppModel, initialSection: DashboardSection = .overview) {
@@ -84,6 +85,7 @@ struct DashboardView: View {
             .background(Color(nsColor: .windowBackgroundColor))
         }
         .frame(minWidth: 880, minHeight: 600)
+        .id(appLanguage)
     }
 
     private var dashboardToolbar: some View {

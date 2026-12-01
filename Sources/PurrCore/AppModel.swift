@@ -51,6 +51,7 @@ enum AppDefaults {
     static let batteryRetentionDays = "batteryRetentionDays"
     static let smartAlertsEnabled = "smartAlertsEnabled"
     static let autoCheckUpdates = "autoCheckUpdates"
+    static let appLanguage = AppLanguage.defaultsKey
 
     static func register() {
         UserDefaults.standard.register(defaults: [
@@ -58,6 +59,7 @@ enum AppDefaults {
             restWhenIdle: true,
             historyEnabled: true,
             statusMetric: StatusMetric.cpu.rawValue,
+            appLanguage: AppLanguage.system.rawValue,
             detailedProcessInterval: 5,
             batteryRetentionDays: 0,
             smartAlertsEnabled: false,
@@ -365,13 +367,25 @@ final class AppModel: ObservableObject {
                 importingPetAsset = false
             }
             do {
-                petAnimation = try await Task.detached(priority: .userInitiated) {
-                    try petAnimationStore.importAnimation(from: url)
+                let processed = try await Task.detached(priority: .userInitiated) {
+                    try petAnimationStore.importProcessedAnimation(from: url)
                 }.value
+                petAnimation = processed.frames
             } catch {
                 petPhotoError = tr(error.localizedDescription)
             }
         }
+    }
+
+    func applyProcessedPet(_ processed: PetProcessedSprite) async throws {
+        guard let petAnimationStore else { throw PetAnimationError.invalidImage }
+        importingPetAsset = true
+        petPhotoError = nil
+        defer { importingPetAsset = false }
+        let frames = try await Task.detached(priority: .userInitiated) {
+            try petAnimationStore.saveProcessedAnimation(processed)
+        }.value
+        petAnimation = frames
     }
 
     func resetPetAnimation() {
@@ -396,9 +410,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Works in any web/mobile AI chat (ChatGPT, Gemini, Claude, Grok, etc.) without Codex or local paths.
+    var universalChatPetPrompt: String {
+        tr("Используй прикреплённое фото как образец внешности питомца (сохрани окрас, пропорции и особенности).\nНарисуй ОДНО изображение-спрайтшит: сетка 4 столбца × 2 строки (8 равных ячеек), 8 последовательных фаз плавного бега слева направо, порядок чтения по строкам.\nПитомец целиком в каждой ячейке, бежит вправо, одинаковый масштаб и ровная линия лап, с небольшими полями внутри ячейки.\nБез текста, рамок, линий сетки, теней, земли и других животных.\nФон: прозрачный PNG; если генератор не умеет прозрачность — чистый однотонный контрастный фон (например, однотонный белый или светло-зелёный, НЕ шахматка).\nЕсли ты текстовая модель и не генерируешь картинки, верни готовый промпт для генератора изображений и честно скажи об этом.")
+    }
+
+    /// Optional prompt for file-aware local AI agents (Codex, Claude Code, Antigravity, etc.).
     var petGenerationPrompt: String? {
         guard petPhoto != nil, let petPhotoStore else { return nil }
-        return tr("Создай бегущего питомца для PurrCore. Фото-референс на этом Mac:\n%@\n\nИспользуй фото как референс внешности, сохрани окрас, пропорции и особенности питомца.\nСоздай PNG с прозрачным фоном: ровно 8 кадров в одном горизонтальном ряду.\nРекомендуемый размер 3072×384: 8 одинаковых ячеек 384×384.\nВ каждом кадре питомец целиком, бежит вправо. Одинаковый масштаб, линия лап и камера.\nПолный плавный цикл бега, без растягивания тела. Оставь прозрачные поля внутри каждой ячейки.\nБез текста, сетки, рамок, теней, земли и других животных.\nСохрани готовую ленту PNG в отдельный файл и укажи путь для импорта в PurrCore.\nПроверь, что кадры стоят в равных ячейках и не пересекают их границы.\nЕсли генератор не поддерживает прозрачный фон, объясни ограничение до генерации.", String(describing: petPhotoStore.referencePhotoURL.path))
+        return tr("Создай бегущего питомца для PurrCore. Фото-референс на этом Mac:\n%@\n\nИспользуй фото как референс внешности, сохрани окрас, пропорции и особенности питомца.\nСоздай спрайтшит PNG: сетка 4 столбца × 2 строки (или 8 кадров в один горизонтальный ряд) на прозрачном либо чистом однотонном фоне (не шахматка).\nВ каждом кадре питомец целиком, бежит вправо. Одинаковый масштаб, линия лап и камера.\nПолный плавный цикл бега, без растягивания тела. Оставь свободные поля внутри каждой ячейки.\nБез текста, сетки, рамок, теней, земли и других животных.\nСохрани готовый файл и укажи путь для импорта в студию питомца PurrCore.", String(describing: petPhotoStore.referencePhotoURL.path))
     }
 
     func showPetReferenceInFinder() {

@@ -3,11 +3,19 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-/// Imports one horizontal PNG strip. All frames are committed as one atomic file.
+/// Imports and stores custom pet animations atomically.
+/// Supports legacy 8-frame transparent PNG strips as well as arbitrary 1...16 frame sheets,
+/// non-PNG formats (JPEG/WebP/HEIC/TIFF/GIF), grids (4×2, 2×4, 1×8, 3×3, custom),
+/// single photos, and built-in background removal via `PetSpriteProcessor`.
 public struct PetAnimationStore: Sendable {
     public static let frameCount = 8
     private let directory: URL
     private var animationURL: URL { directory.appendingPathComponent("animation.png") }
+    private var metadataURL: URL { directory.appendingPathComponent("metadata.json") }
+
+    private struct Metadata: Codable {
+        let frameCount: Int
+    }
 
     public init(applicationSupportDirectory: URL) {
         directory = applicationSupportDirectory.appendingPathComponent("Pet", isDirectory: true)
@@ -15,31 +23,71 @@ public struct PetAnimationStore: Sendable {
 
     public func load() throws -> [CGImage]? {
         guard FileManager.default.fileExists(atPath: animationURL.path) else { return nil }
-        return try frames(in: readStrip(from: animationURL))
+        let storedCount = readStoredFrameCount() ?? Self.frameCount
+        return try frames(in: readStrip(from: animationURL, allowAnyAspect: storedCount < 4), frameCount: storedCount)
     }
 
+    /// Legacy strict 8-frame horizontal PNG strip import (preserves exact behavior for existing callers & tests).
     public func importAnimation(from url: URL) throws -> [CGImage] {
-        let strip = try readStrip(from: url)
-        let result = try frames(in: strip)
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
-            throw PetAnimationError.invalidStrip
-        }
-        CGImageDestinationAddImage(destination, strip, nil)
-        guard CGImageDestinationFinalize(destination) else { throw PetAnimationError.invalidStrip }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        try (data as Data).write(to: animationURL, options: .atomic)
+        let strip = try readStrip(from: url, allowAnyAspect: false)
+        let result = try frames(in: strip, frameCount: Self.frameCount)
+        try persist(stripImage: strip, frameCount: Self.frameCount)
         return result
+    }
+
+    /// Flexible Pet Studio import supporting any grid, format, animated GIF, single photo, and background removal.
+    public func importProcessedAnimation(from url: URL, options: PetImportOptions = PetImportOptions()) throws -> PetProcessedSprite {
+        let processed = try PetSpriteProcessor.process(url: url, options: options)
+        try persist(stripImage: processed.stripImage, frameCount: processed.frames.count)
+        return processed
+    }
+
+    /// Persists an already-processed `PetProcessedSprite` preview atomically.
+    public func saveProcessedAnimation(_ processed: PetProcessedSprite) throws -> [CGImage] {
+        guard !processed.frames.isEmpty else { throw PetAnimationError.emptyFrames }
+        try persist(stripImage: processed.stripImage, frameCount: processed.frames.count)
+        return processed.frames
     }
 
     public func reset() throws {
         if FileManager.default.fileExists(atPath: animationURL.path) {
             try FileManager.default.removeItem(at: animationURL)
         }
+        if FileManager.default.fileExists(atPath: metadataURL.path) {
+            try FileManager.default.removeItem(at: metadataURL)
+        }
     }
 
-    private func readStrip(from url: URL) throws -> CGImage {
+    private func persist(stripImage: CGImage, frameCount: Int) throws {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+            throw PetAnimationError.invalidStrip
+        }
+        CGImageDestinationAddImage(destination, stripImage, nil)
+        guard CGImageDestinationFinalize(destination) else { throw PetAnimationError.invalidStrip }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        try (data as Data).write(to: animationURL, options: .atomic)
+
+        if frameCount == Self.frameCount {
+            if FileManager.default.fileExists(atPath: metadataURL.path) {
+                try? FileManager.default.removeItem(at: metadataURL)
+            }
+        } else {
+            let meta = try JSONEncoder().encode(Metadata(frameCount: frameCount))
+            try meta.write(to: metadataURL, options: .atomic)
+        }
+    }
+
+    private func readStoredFrameCount() -> Int? {
+        guard let data = try? Data(contentsOf: metadataURL),
+              let meta = try? JSONDecoder().decode(Metadata.self, from: data),
+              (1...PetSpriteProcessor.maxImportedFrames).contains(meta.frameCount)
+        else { return nil }
+        return meta.frameCount
+    }
+
+    private func readStrip(from url: URL, allowAnyAspect: Bool) throws -> CGImage {
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true, let size = values.fileSize, size <= PetPhotoStore.maximumInputBytes else {
             throw PetAnimationError.invalidStrip
@@ -51,7 +99,9 @@ public struct PetAnimationStore: Sendable {
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
               let width = properties[kCGImagePropertyPixelWidth as String] as? Int,
               let height = properties[kCGImagePropertyPixelHeight as String] as? Int,
-              width >= 128, height >= 16, width > height, width <= 16_384, height <= 4_096,
+              width >= (allowAnyAspect ? 16 : 128), height >= 16,
+              (allowAnyAspect || width > height),
+              width <= 16_384, height <= 4_096,
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceThumbnailMaxPixelSize: 3_072,
@@ -60,10 +110,11 @@ public struct PetAnimationStore: Sendable {
         return image
     }
 
-    private func frames(in strip: CGImage) throws -> [CGImage] {
-        let frames = try (0..<Self.frameCount).map { index in
-            let start = index * strip.width / Self.frameCount
-            let end = (index + 1) * strip.width / Self.frameCount
+    private func frames(in strip: CGImage, frameCount: Int) throws -> [CGImage] {
+        let safeCount = max(1, frameCount)
+        let frames = try (0..<safeCount).map { index in
+            let start = index * strip.width / safeCount
+            let end = (index + 1) * strip.width / safeCount
             guard let frame = strip.cropping(to: CGRect(x: start, y: 0, width: end - start, height: strip.height)) else {
                 throw PetAnimationError.invalidStrip
             }
@@ -121,7 +172,17 @@ public struct PetAnimationStore: Sendable {
 
 public enum PetAnimationError: LocalizedError, Equatable {
     case invalidStrip
+    case invalidImage
+    case emptyFrames
+
     public var errorDescription: String? {
-        "Выбери PNG до 20 МБ: восемь кадров в одном горизонтальном ряду, на прозрачном фоне."
+        switch self {
+        case .invalidStrip:
+            return "Выбери PNG до 20 МБ: восемь кадров в одном горизонтальном ряду, на прозрачном фоне."
+        case .invalidImage:
+            return "Не удалось открыть изображение до 20 МБ. Поддерживаются PNG, JPEG, WebP, HEIC, TIFF и GIF."
+        case .emptyFrames:
+            return "Не удалось найти питомца на кадрах. Попробуй ослабить удаление фона или выбрать другую сетку."
+        }
     }
 }

@@ -1,0 +1,733 @@
+import AppKit
+import PurrCoreCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+private enum PetPromptTarget: String, CaseIterable, Identifiable {
+    case anyChat
+    case localAgent
+
+    var id: String { rawValue }
+}
+
+struct PetStudioView: View {
+    @ObservedObject var model: AppModel
+    let onClose: () -> Void
+
+    @AppStorage(AppDefaults.appLanguage) private var appLanguage = AppLanguage.system.rawValue
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var sourceImage: CGImage?
+    @State private var sourceFrames: [CGImage] = []
+    @State private var sourceWasAnimated = false
+    @State private var sourceFileName: String?
+    @State private var options = PetImportOptions()
+    @State private var processed: PetProcessedSprite?
+    @State private var isProcessing = false
+    @State private var errorMessage: String?
+    @State private var isDropTargeted = false
+    @State private var previewCPU: Double = 38
+    @State private var promptTarget: PetPromptTarget = .anyChat
+    @State private var copiedPrompt = false
+    @State private var processingTask: Task<Void, Never>?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            toolbar
+            Divider()
+            HStack(spacing: 0) {
+                leftWorkspace
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Divider()
+                rightInspector
+                    .frame(width: 292)
+            }
+            Divider()
+            bottomBar
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(minWidth: 760, minHeight: 560)
+        .id(appLanguage)
+        .onChange(of: options) { _, _ in
+            reprocessCurrentSource()
+        }
+        .onDisappear {
+            processingTask?.cancel()
+        }
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: 10) {
+            Text(tr("Студия питомца"))
+                .font(.system(size: 15.5, weight: .semibold))
+                .fixedSize()
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.12))
+                .frame(width: 1, height: 14)
+
+            Text(tr("Спрайтшит, GIF или обычное фото · локально на Mac"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            Button {
+                pasteFromClipboard()
+            } label: {
+                Label(tr("Вставить"), systemImage: "doc.on.clipboard")
+            }
+            .controlSize(.small)
+            .keyboardShortcut("v", modifiers: .command)
+
+            Button {
+                chooseSourceFile()
+            } label: {
+                Label(tr("Открыть файл…"), systemImage: "folder")
+            }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 50)
+    }
+
+    private var leftWorkspace: some View {
+        VStack(spacing: 12) {
+            dropCanvas
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            aiPromptCard
+        }
+        .padding(14)
+    }
+
+    private var dropCanvas: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.85))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(
+                            isDropTargeted ? Color.accentColor : Color.primary.opacity(0.10),
+                            style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1, dash: sourceImage == nil ? [5, 4] : [])
+                        )
+                }
+
+            if let sourceImage {
+                GeometryReader { proxy in
+                    let pad: CGFloat = 14
+                    let avail = CGSize(width: max(proxy.size.width - pad * 2, 1), height: max(proxy.size.height - pad * 2, 1))
+                    let imgAspect = CGFloat(sourceImage.width) / max(CGFloat(sourceImage.height), 1)
+                    let boxAspect = avail.width / max(avail.height, 1)
+                    let drawSize: CGSize = imgAspect > boxAspect
+                        ? CGSize(width: avail.width, height: avail.width / imgAspect)
+                        : CGSize(width: avail.height * imgAspect, height: avail.height)
+
+                    let resolvedGrid = sourceWasAnimated
+                        ? (columns: 1, rows: 1)
+                        : PetSpriteProcessor.resolveGrid(for: sourceImage, options: options)
+
+                    ZStack {
+                        Image(nsImage: NSImage(cgImage: sourceImage, size: .zero))
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: drawSize.width, height: drawSize.height)
+
+                        if !sourceWasAnimated {
+                            GridOverlay(
+                                columns: resolvedGrid.columns,
+                                rows: resolvedGrid.rows,
+                                insetFraction: options.cellInsetFraction
+                            )
+                            .frame(width: drawSize.width, height: drawSize.height)
+                        }
+                    }
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+                }
+                .overlay(alignment: .topLeading) {
+                    if let sourceFileName {
+                        Text(sourceFileName)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .padding(8)
+                    }
+                }
+            } else {
+                VStack(spacing: 10) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(.secondary)
+                    Text(tr("Перетащи спрайтшит, GIF или фото питомца"))
+                        .font(.system(size: 13.5, weight: .semibold))
+                    Text(tr("PNG, JPEG, WebP, HEIC, TIFF и анимированный GIF. Подойдёт любая сетка (4×2, 1×8, 3×3) и любой фон — PurrCore сам нарежет и вырежет."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 340)
+                    HStack(spacing: 8) {
+                        Button(tr("Выбрать файл…")) {
+                            chooseSourceFile()
+                        }
+                        .controlSize(.small)
+                        Button(tr("Вставить из буфера")) {
+                            pasteFromClipboard()
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(20)
+            }
+        }
+        .onDrop(of: [.fileURL, .image], isTargeted: $isDropTargeted) { providers in
+            handleDrop(providers)
+        }
+    }
+
+    private var aiPromptCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(tr("Инструкция для любой нейросети"))
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Picker("", selection: $promptTarget) {
+                    Text(tr("Любой AI-чат")).tag(PetPromptTarget.anyChat)
+                    Text(tr("Агент с файлами")).tag(PetPromptTarget.localAgent)
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .labelsHidden()
+                .frame(width: 224)
+            }
+
+            if promptTarget == .anyChat {
+                Text(tr("1) Прикрепи фото питомца в ChatGPT, Gemini, Claude или Grok и вставь задание. 2) Скопируй или скачай картинку (4×2 или 1×8, любой фон). 3) Нажми «Вставить» (⌘V) или перетащи файл выше."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(tr("Для Codex, Claude Code и других локальных агентов: выбери фото-референс, скопируй задание с путём к файлу и перетащи готовый лист сюда."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 8) {
+                if promptTarget == .localAgent {
+                    Button(model.petPhoto == nil ? tr("Выбрать фото-референс…") : tr("Заменить фото…")) {
+                        chooseReferencePhoto()
+                    }
+                    .controlSize(.small)
+                }
+
+                Button {
+                    copyPrompt()
+                } label: {
+                    if copiedPrompt {
+                        Label(tr("Скопировано"), systemImage: "checkmark")
+                    } else {
+                        Label(tr("Скопировать задание"), systemImage: "doc.on.doc")
+                    }
+                }
+                .controlSize(.small)
+                .disabled(promptTarget == .localAgent && model.petPhoto == nil)
+
+                Spacer()
+            }
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.85))
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        }
+    }
+
+    private var rightInspector: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                livePreviewSection
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(tr("НАРЕЗКА И ФОН"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+
+                    if !sourceWasAnimated {
+                        Picker(tr("Сетка"), selection: $options.gridPreset) {
+                            Text(tr("Авто")).tag(PetGridPreset.auto)
+                            Text("4 × 2 (8)").tag(PetGridPreset.grid4x2)
+                            Text("1 × 8").tag(PetGridPreset.strip8x1)
+                            Text("2 × 4 (8)").tag(PetGridPreset.grid2x4)
+                            Text("3 × 2 (6)").tag(PetGridPreset.grid3x2)
+                            Text("1 × 6").tag(PetGridPreset.strip6x1)
+                            Text("1 × 4").tag(PetGridPreset.strip4x1)
+                            Text("2 × 2 (4)").tag(PetGridPreset.grid2x2)
+                            Text("3 × 3 (9)").tag(PetGridPreset.grid3x3)
+                            Text("4 × 4 (16)").tag(PetGridPreset.grid4x4)
+                            Divider()
+                            Text(tr("1 фото → мягкий бег")).tag(PetGridPreset.singlePhotoAnimated)
+                            Text(tr("1 фото → стикер")).tag(PetGridPreset.singlePhotoStatic)
+                            Divider()
+                            Text(tr("Своя сетка…")).tag(PetGridPreset.custom)
+                        }
+                        .controlSize(.small)
+
+                        if options.gridPreset == .custom {
+                            HStack(spacing: 12) {
+                                Stepper(value: $options.customColumns, in: 1...12) {
+                                    Text(tr("Столбцы: %@", String(options.customColumns)))
+                                        .font(.caption)
+                                        .monospacedDigit()
+                                }
+                                Stepper(value: $options.customRows, in: 1...6) {
+                                    Text(tr("Строки: %@", String(options.customRows)))
+                                        .font(.caption)
+                                        .monospacedDigit()
+                                }
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
+                    Picker(tr("Фон"), selection: $options.backgroundMode) {
+                        Text(tr("Авто")).tag(PetBackgroundRemovalMode.auto)
+                        Text(tr("Убрать от краёв")).tag(PetBackgroundRemovalMode.solidBorder)
+                        Text(tr("Нейросеть macOS (Vision)")).tag(PetBackgroundRemovalMode.visionSubject)
+                        Text(tr("Не трогать")).tag(PetBackgroundRemovalMode.none)
+                    }
+                    .controlSize(.small)
+
+                    if options.backgroundMode == .auto || options.backgroundMode == .solidBorder {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(tr("Допуск фона"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("\(Int((options.backgroundTolerance * 100).rounded()))%")
+                                    .font(.caption.weight(.medium))
+                                    .monospacedDigit()
+                            }
+                            Slider(value: $options.backgroundTolerance, in: 0.04...0.40, step: 0.01)
+                                .controlSize(.small)
+                        }
+                    }
+
+                    if !sourceWasAnimated {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(tr("Обрезка краёв ячейки"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("\(Int((options.cellInsetFraction * 100).rounded()))%")
+                                    .font(.caption.weight(.medium))
+                                    .monospacedDigit()
+                            }
+                            Slider(value: $options.cellInsetFraction, in: 0.0...0.20, step: 0.01)
+                                .controlSize(.small)
+                        }
+                    }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(tr("СТАБИЛИЗАЦИЯ"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+
+                    Toggle(tr("Выровнять по линии лап"), isOn: $options.alignFrames)
+                        .font(.callout)
+                        .controlSize(.small)
+
+                    Toggle(tr("Отразить вправо"), isOn: $options.flipHorizontally)
+                        .font(.callout)
+                        .controlSize(.small)
+
+                    Toggle(tr("Пропускать пустые кадры"), isOn: $options.skipEmptyTrailingFrames)
+                        .font(.callout)
+                        .controlSize(.small)
+                }
+
+                if let errorMessage {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(14)
+        }
+    }
+
+    private var livePreviewSection: some View {
+        let previewFrames = processed?.frames ?? model.petAnimation
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(tr("ПРЕДПРОСМОТР"))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if isProcessing {
+                    ProgressView().controlSize(.mini)
+                } else if let processed {
+                    Text(tr("%@ кадр. · %@×%@", String(processed.frames.count), String(processed.columns), String(processed.rows)))
+                        .font(.caption2)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                menuBarPreviewChip(frames: previewFrames, dark: false)
+                menuBarPreviewChip(frames: previewFrames, dark: true)
+            }
+
+            HStack {
+                Spacer()
+                AnimatedPetView(
+                    cpuPercent: previewCPU,
+                    animationEnabled: true,
+                    isResting: false,
+                    reduceMotion: reduceMotion,
+                    customFrames: previewFrames
+                )
+                .frame(width: 96, height: 48)
+                Spacer()
+            }
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+            }
+
+            HStack(spacing: 8) {
+                Text(tr("Тест темпа"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Slider(value: $previewCPU, in: 10...95, step: 5)
+                    .controlSize(.small)
+                Text("\(Int(previewCPU))%")
+                    .font(.caption.weight(.medium))
+                    .monospacedDigit()
+                    .frame(width: 34, alignment: .trailing)
+            }
+        }
+    }
+
+    private func menuBarPreviewChip(frames: [CGImage]?, dark: Bool) -> some View {
+        HStack(spacing: 4) {
+            AnimatedPetView(
+                cpuPercent: previewCPU,
+                animationEnabled: true,
+                isResting: false,
+                reduceMotion: reduceMotion,
+                customFrames: frames
+            )
+            .frame(width: CatAsset.menuBarSize.width, height: CatAsset.menuBarSize.height)
+            Text("38%")
+                .font(Font(AppFonts.statusItemButton))
+                .monospacedDigit()
+                .foregroundStyle(dark ? .white : .black)
+        }
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity)
+        .frame(height: 30)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(dark ? Color(white: 0.14) : Color(white: 0.94))
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(Color.primary.opacity(0.10), lineWidth: 1)
+        }
+    }
+
+    private var bottomBar: some View {
+        HStack(spacing: 10) {
+            if model.petAnimation != nil {
+                Button(tr("Вернуть бегущую кошку")) {
+                    model.resetPetAnimation()
+                }
+                .controlSize(.small)
+            }
+            Spacer()
+            Button(tr("Отмена"), action: onClose)
+                .keyboardShortcut(.cancelAction)
+            Button(tr("Применить питомца")) {
+                applyPet()
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
+            .disabled(processed == nil || isProcessing || model.importingPetAsset)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 48)
+    }
+
+    // MARK: - Actions
+
+    private func chooseSourceFile() {
+        let panel = NSOpenPanel()
+        panel.title = tr("Выбрать спрайтшит, GIF или фото питомца")
+        panel.message = tr("Поддерживаются PNG, JPEG, WebP, HEIC, TIFF и анимированный GIF до 20 МБ.")
+        panel.allowedContentTypes = [.image, .gif]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            loadFromURL(url)
+        }
+    }
+
+    private func chooseReferencePhoto() {
+        let panel = NSOpenPanel()
+        panel.title = tr("Фото твоего питомца")
+        panel.message = tr("Выбери изображение до 20 МБ. Фото не отправляется в интернет.")
+        panel.allowedContentTypes = [.image]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            model.importPetPhoto(from: url)
+        }
+    }
+
+    private func pasteFromClipboard() {
+        let pasteboard = NSPasteboard.general
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let first = urls.first
+        {
+            loadFromURL(first)
+            return
+        }
+
+        let imageTypes: [NSPasteboard.PasteboardType] = [
+            NSPasteboard.PasteboardType(UTType.gif.identifier),
+            .png,
+            .tiff,
+            NSPasteboard.PasteboardType(UTType.jpeg.identifier),
+            NSPasteboard.PasteboardType(UTType.webP.identifier)
+        ]
+        for type in imageTypes {
+            if let data = pasteboard.data(forType: type), !data.isEmpty {
+                loadFromData(data, label: tr("Буфер обмена"))
+                return
+            }
+        }
+        errorMessage = tr("В буфере обмена нет изображения. Скопируй картинку из чата ИИ и нажми «Вставить».")
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let url: URL?
+                    if let data = item as? Data {
+                        url = URL(dataRepresentation: data, relativeTo: nil)
+                    } else {
+                        url = item as? URL
+                    }
+                    guard let url else { return }
+                    Task { @MainActor in
+                        loadFromURL(url)
+                    }
+                }
+                return true
+            }
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    guard let data else { return }
+                    Task { @MainActor in
+                        loadFromData(data, label: tr("Перетащенное изображение"))
+                    }
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    private func loadFromURL(_ url: URL) {
+        errorMessage = nil
+        isProcessing = true
+        processingTask?.cancel()
+        processingTask = Task { @MainActor in
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let loaded = try await Task.detached(priority: .userInitiated) {
+                    try PetSpriteProcessor.loadSourceImage(from: url)
+                }.value
+                guard !Task.isCancelled else { return }
+                sourceFrames = loaded.frames
+                sourceImage = loaded.frames.first
+                sourceWasAnimated = loaded.isAnimated
+                sourceFileName = url.lastPathComponent
+                reprocessCurrentSource()
+            } catch {
+                guard !Task.isCancelled else { return }
+                isProcessing = false
+                errorMessage = tr(error.localizedDescription)
+            }
+        }
+    }
+
+    private func loadFromData(_ data: Data, label: String) {
+        errorMessage = nil
+        isProcessing = true
+        processingTask?.cancel()
+        processingTask = Task { @MainActor in
+            do {
+                let loaded = try await Task.detached(priority: .userInitiated) {
+                    try PetSpriteProcessor.loadSourceImage(from: data)
+                }.value
+                guard !Task.isCancelled else { return }
+                sourceFrames = loaded.frames
+                sourceImage = loaded.frames.first
+                sourceWasAnimated = loaded.isAnimated
+                sourceFileName = label
+                reprocessCurrentSource()
+            } catch {
+                guard !Task.isCancelled else { return }
+                isProcessing = false
+                errorMessage = tr(error.localizedDescription)
+            }
+        }
+    }
+
+    private func reprocessCurrentSource() {
+        guard !sourceFrames.isEmpty else {
+            isProcessing = false
+            return
+        }
+        let framesCopy = sourceFrames
+        let animated = sourceWasAnimated
+        let currentOptions = options
+        isProcessing = true
+        errorMessage = nil
+        processingTask?.cancel()
+        processingTask = Task { @MainActor in
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try PetSpriteProcessor.process(sourceFrames: framesCopy, isAnimated: animated, options: currentOptions)
+                }.value
+                guard !Task.isCancelled else { return }
+                processed = result
+                isProcessing = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                processed = nil
+                isProcessing = false
+                errorMessage = tr(error.localizedDescription)
+            }
+        }
+    }
+
+    private func copyPrompt() {
+        let prompt: String?
+        switch promptTarget {
+        case .anyChat:
+            prompt = model.universalChatPetPrompt
+        case .localAgent:
+            prompt = model.petGenerationPrompt
+        }
+        guard let prompt else { return }
+        NSPasteboard.general.clearContents()
+        if NSPasteboard.general.setString(prompt, forType: .string) {
+            copiedPrompt = true
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                copiedPrompt = false
+            }
+        }
+    }
+
+    private func applyPet() {
+        guard let processed else { return }
+        Task { @MainActor in
+            do {
+                try await model.applyProcessedPet(processed)
+                onClose()
+            } catch {
+                errorMessage = tr(error.localizedDescription)
+            }
+        }
+    }
+}
+
+private struct GridOverlay: View {
+    let columns: Int
+    let rows: Int
+    let insetFraction: Double
+
+    var body: some View {
+        GeometryReader { proxy in
+            let w = proxy.size.width
+            let h = proxy.size.height
+            let cellW = w / CGFloat(max(columns, 1))
+            let cellH = h / CGFloat(max(rows, 1))
+
+            ZStack(alignment: .topLeading) {
+                Path { path in
+                    for c in 1..<max(columns, 1) {
+                        let x = CGFloat(c) * cellW
+                        path.move(to: CGPoint(x: x, y: 0))
+                        path.addLine(to: CGPoint(x: x, y: h))
+                    }
+                    for r in 1..<max(rows, 1) {
+                        let y = CGFloat(r) * cellH
+                        path.move(to: CGPoint(x: 0, y: y))
+                        path.addLine(to: CGPoint(x: w, y: y))
+                    }
+                }
+                .stroke(Color.accentColor.opacity(0.85), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+
+                if insetFraction > 0.005 {
+                    let insetX = cellW * CGFloat(insetFraction)
+                    let insetY = cellH * CGFloat(insetFraction)
+                    ForEach(0..<max(rows, 1), id: \.self) { r in
+                        ForEach(0..<max(columns, 1), id: \.self) { c in
+                            Rectangle()
+                                .stroke(Color.orange.opacity(0.75), lineWidth: 1)
+                                .frame(width: max(1, cellW - insetX * 2), height: max(1, cellH - insetY * 2))
+                                .offset(x: CGFloat(c) * cellW + insetX, y: CGFloat(r) * cellH + insetY)
+                        }
+                    }
+                }
+
+                if columns * rows > 1 {
+                    ForEach(0..<max(rows, 1), id: \.self) { r in
+                        ForEach(0..<max(columns, 1), id: \.self) { c in
+                            let index = r * columns + c + 1
+                            Text("\(index)")
+                                .font(.system(size: 9, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 3, style: .continuous))
+                                .offset(x: CGFloat(c) * cellW + 4, y: CGFloat(r) * cellH + 4)
+                        }
+                    }
+                }
+            }
+            .overlay {
+                Rectangle()
+                    .stroke(Color.accentColor.opacity(0.7), lineWidth: 1)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}

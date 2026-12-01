@@ -198,6 +198,13 @@ final class AppServices {
     let dashboardController = DashboardWindowController()
     let ssdHealthController = SSDHealthWindowController()
     let settingsController = SettingsWindowController()
+    let petStudioController = PetStudioWindowController()
+
+    func refreshLocalizedWindowTitles() {
+        settingsController.refreshLocalizedTitle()
+        ssdHealthController.refreshLocalizedTitle()
+        petStudioController.refreshLocalizedTitle()
+    }
 
     private init() {}
 }

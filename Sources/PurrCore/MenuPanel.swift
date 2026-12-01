@@ -226,6 +226,8 @@ struct MenuPanel: View {
                 .accessibilityLabel(batteryText(for: battery))
             }
 
+            portsSummaryRow
+
             usageSummary
 
             telemetryLedgerStrip
@@ -236,6 +238,44 @@ struct MenuPanel: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 13)
+    }
+
+    private var portsSummaryRow: some View {
+        let total = model.hardware.ports.count
+        let active = model.hardware.ports.filter(\.isConnected).count
+        return Button {
+            NSApp.activate(ignoringOtherApps: true)
+            onOpenDashboard(.hardware, .ports)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "cable.connector.horizontal")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text(tr("Порты"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 6)
+                if total > 0 {
+                    Text(tr("%@ из %@ заняты", String(active), String(total)))
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(total > 0 ? tr("Порты: %@ из %@ заняты", String(active), String(total)) : tr("Порты"))
     }
 
     @ViewBuilder
@@ -536,17 +576,12 @@ struct MenuPanel: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 2) {
-            PopoverFooterButton(title: tr("Панель"), symbol: "chart.xyaxis.line") {
+        HStack(spacing: 4) {
+            PopoverFooterButton(title: tr("История"), symbol: "chart.xyaxis.line") {
                 NSApp.activate(ignoringOtherApps: true)
                 onOpenDashboard(.overview, nil)
             }
             .keyboardShortcut("h")
-
-            PopoverFooterButton(title: tr("Порты"), symbol: "cable.connector.horizontal") {
-                NSApp.activate(ignoringOtherApps: true)
-                onOpenDashboard(.hardware, nil)
-            }
 
             PopoverFooterButton(title: "SSD", symbol: "internaldrive") {
                 NSApp.activate(ignoringOtherApps: true)
@@ -559,11 +594,11 @@ struct MenuPanel: View {
             }
             .keyboardShortcut(",")
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 6)
 
             PopoverFooterButton(title: tr("Выйти"), symbol: nil, action: onQuit)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 10)
         .padding(.vertical, 7)
     }
 }

@@ -207,6 +207,7 @@ public struct DisplayInspection: Identifiable, Equatable, Codable, Sendable {
     public let supportsHDR: Bool?
     public let supportsVRR: Bool?
     public let connectionDescription: String?
+    public let matchedPortID: String?
 
     public init(
         id: String,
@@ -222,7 +223,8 @@ public struct DisplayInspection: Identifiable, Equatable, Codable, Sendable {
         linkSummary: String?,
         supportsHDR: Bool?,
         supportsVRR: Bool?,
-        connectionDescription: String?
+        connectionDescription: String?,
+        matchedPortID: String? = nil
     ) {
         self.id = id
         self.displayID = displayID
@@ -238,6 +240,7 @@ public struct DisplayInspection: Identifiable, Equatable, Codable, Sendable {
         self.supportsHDR = supportsHDR
         self.supportsVRR = supportsVRR
         self.connectionDescription = connectionDescription
+        self.matchedPortID = matchedPortID
     }
 
     public var diagnosis: DisplayRefreshDiagnosis {
@@ -904,6 +907,15 @@ private enum AnyCodableValue: Decodable {
 
 // MARK: - Complete Hardware Snapshot
 
+public enum MacFormFactor: String, Equatable, Codable, Sendable {
+    case macBook
+    case macMini
+    case macStudio
+    case iMac
+    case macPro
+    case macDesktop
+}
+
 public struct HardwareSnapshot: Equatable, Sendable {
     public let capturedAt: Date
     public let displays: [DisplayInspection]
@@ -911,6 +923,9 @@ public struct HardwareSnapshot: Equatable, Sendable {
     public let peripherals: [PeripheralBatteryItem]
     public let builtInPower: BuiltInPowerReading
     public let externalPlug: HomeAssistantPlugReading?
+    public let macModelLabel: String
+    public let macSymbolName: String
+    public let macFormFactor: MacFormFactor
 
     public static let empty = HardwareSnapshot(
         capturedAt: .distantPast,
@@ -927,7 +942,10 @@ public struct HardwareSnapshot: Equatable, Sendable {
         ports: [USBCPortInspection],
         peripherals: [PeripheralBatteryItem],
         builtInPower: BuiltInPowerReading,
-        externalPlug: HomeAssistantPlugReading?
+        externalPlug: HomeAssistantPlugReading?,
+        macModelLabel: String = "Mac",
+        macSymbolName: String = "desktopcomputer",
+        macFormFactor: MacFormFactor = .macDesktop
     ) {
         self.capturedAt = capturedAt
         self.displays = displays
@@ -935,6 +953,9 @@ public struct HardwareSnapshot: Equatable, Sendable {
         self.peripherals = peripherals
         self.builtInPower = builtInPower
         self.externalPlug = externalPlug
+        self.macModelLabel = macModelLabel
+        self.macSymbolName = macSymbolName
+        self.macFormFactor = macFormFactor
     }
 }
 
@@ -1073,6 +1094,10 @@ public final class HardwareInspector: @unchecked Sendable {
         let displays = readDisplays(dpLinks: portResult.displayLinks)
         let peripherals = readPeripherals(now: now)
         let power = readBuiltInPower()
+        let identity = readMacIdentity(hasBattery: {
+            if case .batteryFlow = power { return true }
+            return false
+        }())
 
         return HardwareSnapshot(
             capturedAt: now,
@@ -1080,13 +1105,50 @@ public final class HardwareInspector: @unchecked Sendable {
             ports: portResult.ports,
             peripherals: peripherals,
             builtInPower: power,
-            externalPlug: externalPlug
+            externalPlug: externalPlug,
+            macModelLabel: identity.label,
+            macSymbolName: identity.symbol,
+            macFormFactor: identity.formFactor
         )
+    }
+
+    public static func resolveMacIdentity(model: String, hasBattery: Bool) -> (label: String, symbol: String, formFactor: MacFormFactor) {
+        let lower = model.lowercased()
+        if lower.contains("macbook") || hasBattery {
+            return ("MacBook", "laptopcomputer", .macBook)
+        }
+        if lower.contains("macmini") || ["Mac14,3", "Mac14,12", "Mac16,10", "Mac16,11"].contains(model) {
+            return ("Mac mini", "macmini", .macMini)
+        }
+        if lower.contains("macstudio") || ["Mac13,1", "Mac13,2", "Mac14,13", "Mac14,14", "Mac15,14", "Mac16,9"].contains(model) {
+            return ("Mac Studio", "macstudio", .macStudio)
+        }
+        if lower.contains("imac") || ["Mac15,4", "Mac15,5", "Mac16,2", "Mac16,3"].contains(model) {
+            return ("iMac", "desktopcomputer", .iMac)
+        }
+        if lower.contains("macpro") || model == "Mac14,8" {
+            return ("Mac Pro", "macpro.gen3", .macPro)
+        }
+        return (model.isEmpty ? "Mac" : model, "desktopcomputer", .macDesktop)
+    }
+
+    private func readMacIdentity(hasBattery: Bool) -> (label: String, symbol: String, formFactor: MacFormFactor) {
+        var size = 0
+        sysctlbyname("hw.model", nil, &size, nil, 0)
+        var model = ""
+        if size > 1 {
+            var buf = [CChar](repeating: 0, count: size)
+            if sysctlbyname("hw.model", &buf, &size, nil, 0) == 0 {
+                model = String(cString: buf)
+            }
+        }
+        return Self.resolveMacIdentity(model: model, hasBattery: hasBattery)
     }
 
     // MARK: - Displays (CoreGraphics + IOKit AppleCLCD2/EDID)
 
     private struct DisplayLinkInfo {
+        let portID: String
         let productName: String?
         let edidData: Data?
         let linkSummary: String?
@@ -1102,28 +1164,63 @@ public final class HardwareInspector: @unchecked Sendable {
         let supportsVRR: Bool?
     }
 
+    /// Identifies synthetic software-only dummy displays (e.g. BetterDisplay `0xf0f0` HiDPI dummies)
+    /// that must not duplicate or impersonate a real physical monitor in hardware inspection.
+    public static func isVirtualDummyDisplay(
+        vendorNumber: UInt32,
+        isBuiltIn: Bool,
+        mirroredByOtherDisplay: Bool
+    ) -> Bool {
+        guard !isBuiltIn else { return false }
+        if vendorNumber == 0xF0F0 {
+            return true
+        }
+        if mirroredByOtherDisplay && (vendorNumber == 0x0000 || vendorNumber == 0x756E6B6E) {
+            return true
+        }
+        return false
+    }
+
     private func readDisplays(dpLinks: [DisplayLinkInfo]) -> [DisplayInspection] {
         var displayCount: UInt32 = 0
         guard CGGetOnlineDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else { return [] }
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
-        guard CGGetOnlineDisplayList(displayCount, &ids, &displayCount) == .success else { return [] }
+        var rawIDs = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+        guard CGGetOnlineDisplayList(displayCount, &rawIDs, &displayCount) == .success else { return [] }
+
+        let onlineIDs = Array(rawIDs.prefix(Int(displayCount)))
+        let ids = onlineIDs.filter { displayID in
+            let isBuiltIn = CGDisplayIsBuiltin(displayID) != 0
+            let vendor = CGDisplayVendorNumber(displayID)
+            let mirroredByOther = onlineIDs.contains { other in
+                other != displayID && CGDisplayMirrorsDisplay(other) == displayID
+            }
+            return !Self.isVirtualDummyDisplay(
+                vendorNumber: vendor,
+                isBuiltIn: isBuiltIn,
+                mirroredByOtherDisplay: mirroredByOther
+            )
+        }
 
         let clcdMetas = readCLCDDisplayAttributes()
         let legacyEDIDs = readIODisplayEDIDs()
         let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        let externalDisplayCount = ids.filter { CGDisplayIsBuiltin($0) == 0 }.count
+        let activeExternalLinks = dpLinks.filter { $0.edidData != nil || $0.linkSummary != nil }
 
         var results: [DisplayInspection] = []
-        for (index, displayID) in ids.prefix(Int(displayCount)).enumerated() {
+        for (index, displayID) in ids.enumerated() {
             let isBuiltIn = CGDisplayIsBuiltin(displayID) != 0
             let currentMode = CGDisplayCopyDisplayMode(displayID)
-            let physW = currentMode?.pixelWidth ?? CGDisplayPixelsWide(displayID)
-            let physH = currentMode?.pixelHeight ?? CGDisplayPixelsHigh(displayID)
+            let backingW = currentMode?.pixelWidth ?? CGDisplayPixelsWide(displayID)
+            let backingH = currentMode?.pixelHeight ?? CGDisplayPixelsHigh(displayID)
+            let logicalW = currentMode?.width ?? backingW
+            let logicalH = currentMode?.height ?? backingH
             let rawActiveHz = currentMode?.refreshRate ?? 0
             let activeHz: Double? = rawActiveHz > 0 ? (rawActiveHz * 100.0).rounded() / 100.0 : nil
 
             var maxOfferedHz: Double? = activeHz
             if let allModes = CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode] {
-                for mode in allModes where mode.pixelWidth == physW && mode.pixelHeight == physH {
+                for mode in allModes where (mode.pixelWidth == backingW && mode.pixelHeight == backingH) || (mode.width == logicalW && mode.height == logicalH) {
                     let hz = mode.refreshRate
                     if hz > 0 {
                         maxOfferedHz = max(maxOfferedHz ?? 0, (hz * 100.0).rounded() / 100.0)
@@ -1133,7 +1230,9 @@ public final class HardwareInspector: @unchecked Sendable {
 
             // Match IOKit display attributes and DP/HDMI link info cleanly.
             let matchedCLCD: CLCDDisplayMeta? = clcdMetas.first(where: {
-                if let nw = $0.nativeWidth, let nh = $0.nativeHeight, nw == physW && nh == physH {
+                if let nw = $0.nativeWidth, let nh = $0.nativeHeight,
+                   (nw == backingW && nh == backingH) || (nw == logicalW && nh == logicalH)
+                {
                     return true
                 }
                 return false
@@ -1145,14 +1244,45 @@ public final class HardwareInspector: @unchecked Sendable {
                 {
                     return byName
                 }
+                if !isBuiltIn && externalDisplayCount == 1 && activeExternalLinks.count == 1 {
+                    return activeExternalLinks.first
+                }
                 if !isBuiltIn {
-                    return dpLinks.first(where: { $0.edidData != nil || $0.linkSummary != nil })
+                    return activeExternalLinks.first
+                }
+                return nil
+            }()
+
+            // Only attach matchedPortID when port-to-display mapping is unambiguous (by exact product name OR 1:1 external display/link).
+            let unambiguousPortID: String? = {
+                guard !isBuiltIn, let link = matchedLink else { return nil }
+                if let name = matchedCLCD?.productName, link.productName == name {
+                    return link.portID
+                }
+                if externalDisplayCount == 1 && activeExternalLinks.count == 1 {
+                    return link.portID
                 }
                 return nil
             }()
 
             let edidBytes = matchedLink?.edidData ?? (!isBuiltIn ? legacyEDIDs.first : nil)
             let parsedEDID = edidBytes.flatMap(EDIDParser.parse)
+
+            // On virtual HiDPI scaling (e.g. BetterDisplay 2560x1440 HiDPI -> 5120x2880 framebuffer),
+            // report the true physical panel resolution when logicalW x logicalH matches a declared EDID timing
+            // and backingW x backingH does not.
+            let physW: Int
+            let physH: Int
+            if let parsedEDID,
+               parsedEDID.maxDeclaredHz(width: backingW, height: backingH) == nil,
+               parsedEDID.maxDeclaredHz(width: logicalW, height: logicalH) != nil
+            {
+                physW = logicalW
+                physH = logicalH
+            } else {
+                physW = backingW
+                physH = backingH
+            }
 
             let edidMaxAtRes = parsedEDID?.maxDeclaredHz(width: physW, height: physH)
                 ?? matchedCLCD?.maxRefreshRate
@@ -1177,7 +1307,8 @@ public final class HardwareInspector: @unchecked Sendable {
                 linkSummary: matchedLink?.linkSummary,
                 supportsHDR: matchedCLCD?.supportsHDR,
                 supportsVRR: matchedCLCD?.supportsVRR,
-                connectionDescription: matchedLink?.connectionDescription
+                connectionDescription: matchedLink?.connectionDescription,
+                matchedPortID: unambiguousPortID
             ))
         }
         return results
@@ -1282,6 +1413,7 @@ public final class HardwareInspector: @unchecked Sendable {
             }
 
             // Traverse immediate children for CC/SOP', DisplayPort, and USB device names.
+            let portID = "\(rawName)-\(portNumber)"
             var emarker: EMarkerCapability?
             var dpLinkSummary: String?
             var dpDisplayName: String?
@@ -1305,14 +1437,24 @@ public final class HardwareInspector: @unchecked Sendable {
                         let productName = meta?["ProductName"] as? String
                         let dfpDesc = meta?["DFP Type Description"] as? String
                         let lanes = (childProps["LaneCount"] as? NSNumber)?.intValue ?? 0
-                        let freqList = childProps["NominalSignalingFrequenciesHz"] as? [NSNumber]
-                        let linkStr = formatDPLink(freqHz: freqList?.first?.doubleValue, lanes: lanes)
+                        let linkRateCode = (childProps["LinkRate"] as? NSNumber)?.intValue ?? 0
+                        let freqHz: Double? = {
+                            if let arr = childProps["NominalSignalingFrequenciesHz"] as? [NSNumber] {
+                                return arr.map(\.doubleValue).max()
+                            }
+                            if let set = childProps["NominalSignalingFrequenciesHz"] as? NSSet {
+                                return set.compactMap { ($0 as? NSNumber)?.doubleValue }.max()
+                            }
+                            return nil
+                        }()
+                        let linkStr = formatDPLink(freqHz: freqHz, linkRateCode: linkRateCode, lanes: lanes)
 
                         if isDPActive || edidData != nil {
                             dpActive = isDPActive
                             dpLinkSummary = linkStr
                             dpDisplayName = productName
                             displayLinks.append(DisplayLinkInfo(
+                                portID: portID,
                                 productName: productName,
                                 edidData: edidData,
                                 linkSummary: linkStr,
@@ -1346,14 +1488,31 @@ public final class HardwareInspector: @unchecked Sendable {
                         }
                     }
 
-                    // Collect readable USB device product names from USB2/USB3/USB4 transport children.
-                    if let prod = (childProps["USB Product Name"] as? String)
-                        ?? (childProps["Product"] as? String)
-                        ?? ((childProps["Metadata"] as? [String: Any])?["ProductName"] as? String)
-                    {
-                        let trimmed = prod.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty && !usbNames.contains(trimmed) {
-                            usbNames.append(trimmed)
+                    // Collect readable USB device product names from active USB2/USB3/USB4 transport children.
+                    let childActive = (childProps["Active"] as? Bool) ?? true
+                    if childActive, !childClass.contains("DisplayPort") {
+                        let meta = childProps["Metadata"] as? [String: Any]
+                        let prod = (childProps["USB Product Name"] as? String)
+                            ?? (childProps["Product"] as? String)
+                            ?? (meta?["Product"] as? String)
+                            ?? (meta?["ProductName"] as? String)
+                        let mfg = (childProps["Manufacturer"] as? String)
+                            ?? (meta?["Manufacturer"] as? String)
+                        if let prod {
+                            let cleanProd = prod.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let cleanMfg = (mfg ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            let formatted: String
+                            if !cleanMfg.isEmpty,
+                               cleanMfg.caseInsensitiveCompare("Apple Inc.") != .orderedSame,
+                               !cleanProd.localizedCaseInsensitiveContains(cleanMfg)
+                            {
+                                formatted = "\(cleanMfg) \(cleanProd)"
+                            } else {
+                                formatted = cleanProd
+                            }
+                            if !formatted.isEmpty && !usbNames.contains(formatted) {
+                                usbNames.append(formatted)
+                            }
                         }
                     }
                 }
@@ -1372,7 +1531,7 @@ public final class HardwareInspector: @unchecked Sendable {
             }
 
             ports.append(USBCPortInspection(
-                id: "\(rawName)-\(portNumber)",
+                id: portID,
                 name: rawName,
                 portKind: portKind,
                 portNumber: portNumber,
@@ -1398,19 +1557,32 @@ public final class HardwareInspector: @unchecked Sendable {
         return (ports, displayLinks)
     }
 
-    private func formatDPLink(freqHz: Double?, lanes: Int) -> String? {
-        guard let freqHz, freqHz > 0 else { return nil }
-        let gbps = freqHz / 1_000_000_000.0
-        let standard: String
-        switch gbps {
-        case 19.0...: standard = "UHBR20"
-        case 13.0..<19.0: standard = "UHBR13.5"
-        case 9.5..<13.0: standard = "UHBR10"
-        case 7.5..<9.5: standard = "HBR3"
-        case 5.0..<7.5: standard = "HBR2"
-        case 2.4..<5.0: standard = "HBR"
-        default: standard = "RBR"
+    private func formatDPLink(freqHz: Double?, linkRateCode: Int = 0, lanes: Int) -> String? {
+        let standard: String?
+        if let freqHz, freqHz > 0 {
+            let gbps = freqHz / 1_000_000_000.0
+            switch gbps {
+            case 19.0...: standard = "UHBR20"
+            case 13.0..<19.0: standard = "UHBR13.5"
+            case 9.5..<13.0: standard = "UHBR10"
+            case 7.5..<9.5: standard = "HBR3"
+            case 5.0..<7.5: standard = "HBR2"
+            case 2.4..<5.0: standard = "HBR"
+            default: standard = "RBR"
+            }
+        } else {
+            switch linkRateCode {
+            case 1: standard = "RBR"
+            case 2: standard = "HBR"
+            case 3: standard = "HBR2"
+            case 4: standard = "HBR3"
+            case 5: standard = "UHBR10"
+            case 6: standard = "UHBR13.5"
+            case 7: standard = "UHBR20"
+            default: standard = nil
+            }
         }
+        guard let standard else { return nil }
         return lanes > 0 ? "\(standard) × \(lanes)" : standard
     }
 

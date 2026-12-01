@@ -167,6 +167,12 @@ final class AnimatedPetNSView: NSView {
         let rawSpeed = Float(CatAnimationConfig.baseFrameInterval / interval)
         let speed = (rawSpeed * 20).rounded() / 20
 
+        // Always keep a backing frame on the model layer so offscreen captures (and pre-animation
+        // frames) render the cat sprite crisply while CAKeyframeAnimation drives live playback.
+        if petLayer.contents == nil || framesChanged {
+            petLayer.contents = frames[min(2, frames.count - 1)]
+        }
+
         if petLayer.animation(forKey: "petRun") == nil {
             petLayer.speed = 1
             petLayer.timeOffset = 0
@@ -266,7 +272,14 @@ final class PurrCoreAppDelegate: NSObject, NSApplicationDelegate {
             openSettings: { services.settingsController.show(model: services.model, updater: services.updater) }
         )
 
-        if arguments.contains("--show-hardware") {
+        if let idx = arguments.firstIndex(of: "--dump-screenshots"), idx + 1 < arguments.count {
+            let outputDir = URL(fileURLWithPath: arguments[idx + 1], isDirectory: true)
+            let langArg = arguments.contains("--lang-en") ? AppLanguage.en : (arguments.contains("--lang-ru") ? AppLanguage.ru : nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+                Self.dumpScreenshots(to: outputDir, model: services.model, updater: services.updater, overrideLanguage: langArg)
+                NSApp.terminate(nil)
+            }
+        } else if arguments.contains("--show-hardware") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 services.dashboardController.show(model: services.model, section: .hardware)
             }
@@ -283,6 +296,102 @@ final class PurrCoreAppDelegate: NSObject, NSApplicationDelegate {
                 self?.statusController?.showPopover()
             }
         }
+    }
+
+    private static func dumpScreenshots(
+        to directory: URL,
+        model: AppModel,
+        updater: AppUpdater,
+        overrideLanguage: AppLanguage?
+    ) {
+        let prevLang = UserDefaults.standard.object(forKey: AppDefaults.appLanguage)
+        if let overrideLanguage {
+            UserDefaults.standard.set(overrideLanguage.rawValue, forKey: AppDefaults.appLanguage)
+        }
+        defer {
+            if let prevLang {
+                UserDefaults.standard.set(prevLang, forKey: AppDefaults.appLanguage)
+            } else {
+                UserDefaults.standard.removeObject(forKey: AppDefaults.appLanguage)
+            }
+        }
+
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        func snapshot<V: View>(_ view: V, size: NSSize, to filename: String) {
+            let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+            host.frame = NSRect(origin: .zero, size: size)
+            let window = NSWindow(
+                contentRect: NSRect(origin: NSPoint(x: -4000, y: -4000), size: size),
+                styleMask: [.titled, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            window.contentView = host
+            window.layoutIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+            host.layoutSubtreeIfNeeded()
+
+            let scale: CGFloat = 2.0
+            let pixelW = Int(size.width * scale)
+            let pixelH = Int(size.height * scale)
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: pixelW,
+                pixelsHigh: pixelH,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ) else { return }
+            rep.size = size
+            host.cacheDisplay(in: host.bounds, to: rep)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: directory.appendingPathComponent(filename), options: .atomic)
+            }
+            window.orderOut(nil)
+        }
+
+        snapshot(
+            MenuPanel(
+                model: model,
+                updater: updater,
+                onOpenDashboard: { _, _ in },
+                onOpenSSDHealth: {},
+                onOpenSettings: {},
+                onQuit: {}
+            ),
+            size: NSSize(width: 404, height: 548),
+            to: "menu-panel.png"
+        )
+
+        model.requestedDashboardSection = .hardware
+        model.requestedHardwareFocus = .displays
+        snapshot(
+            DashboardView(model: model, initialSection: .hardware),
+            size: NSSize(width: 1020, height: 640),
+            to: "hardware.png"
+        )
+
+        model.requestedDashboardSection = .hardware
+        model.requestedHardwareFocus = .ports
+        snapshot(
+            DashboardView(model: model, initialSection: .hardware),
+            size: NSSize(width: 1020, height: 640),
+            to: "hardware-usbc.png"
+        )
+
+        snapshot(
+            PetStudioView(model: model, onClose: {}),
+            size: NSSize(width: 780, height: 580),
+            to: "pet-studio.png"
+        )
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -607,7 +716,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
 
         menu.addItem(.separator())
 
-        let historyItem = NSMenuItem(title: tr("Панель") + "…", action: #selector(openDashboardFromContextMenu), keyEquivalent: "h")
+        let historyItem = NSMenuItem(title: tr("История") + "…", action: #selector(openDashboardFromContextMenu), keyEquivalent: "h")
         historyItem.target = self
         menu.addItem(historyItem)
 

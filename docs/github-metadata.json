@@ -1,8 +1,25 @@
 {
   "name": "purrcore",
-  "description": "Native macOS resource monitor with a running pet, readable process groups, local history, awake-time tracking, and read-only SSD health.",
-  "description_ru": "Нативный монитор ресурсов macOS: свой бегущий питомец, понятные процессы, локальная история, бодрствование и показатели здоровья SSD.",
-  "topics": ["macos", "swift", "swiftui", "appkit", "menu-bar", "system-monitor", "resource-monitor", "cpu-monitor", "battery-monitor", "ssd", "sqlite", "runcat", "pet", "local-first"],
+  "description": "Native macOS menu bar monitor: running pet + Pet Studio, CPU/GPU/RAM/SSD, zero-root USB-C/Thunderbolt port map, EDID/Dock refresh diagnostics, and honest power.",
+  "description_ru": "Нативный монитор macOS в строке меню: свой бегущий питомец + Pet Studio, CPU/GPU/RAM/SSD, карта портов USB-C/Thunderbolt без root, проверка EDID/дока и честные ватты.",
+  "topics": [
+    "macos",
+    "swift",
+    "swiftui",
+    "appkit",
+    "menu-bar",
+    "system-monitor",
+    "resource-monitor",
+    "cpu-monitor",
+    "usb-c",
+    "thunderbolt",
+    "edid",
+    "display",
+    "ssd",
+    "runcat",
+    "pet",
+    "local-first"
+  ],
   "license": "Apache-2.0",
   "readme": "README.md",
   "readme_ru": "README.ru.md"

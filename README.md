@@ -6,27 +6,34 @@
 
 [Русский](README.ru.md) · English
 
-PurrCore is a native macOS menu bar system monitor (**RunCat alternative** for Apple Silicon & macOS 14+): your menu-bar pet runs faster when the CPU is busy, while idle overhead stays at `0.0–0.1% CPU` and `~25 MB RAM`.
-Open the popover to see per-core CPU activity, plain-English explanations of ~65 macOS processes, Activity Monitor-aligned RAM/Swap history, awake time, and read-only SSD SMART health.
-Your pet can be a cat, dog, bird, or any other animal.
+PurrCore is a lightweight native macOS menu bar system & hardware monitor (**RunCat alternative** for Apple Silicon & macOS 14+): your menu-bar pet runs faster when the CPU is busy, while idle overhead stays around `0.0–0.1% CPU` and `~25 MB RAM`.
 
-![PurrCore running pet, per-core CPU, and readable process groups](docs/screenshots/purrcore-demo.gif)
+Open the popover for per-core `P`/`E` CPU load, plain-English explanations of ~65 macOS processes, Activity Monitor-aligned RAM/Swap metrics, awake-time tracking, read-only SSD SMART health, a built-in **Pet Studio** (no Photoshop or CLI needed), and a zero-root **Hardware & Ports** inspector with live USB-C/Thunderbolt topology, EDID refresh diagnostics, Dock A→B check, peripheral batteries, and honest wattage.
 
-![Custom pet settings](docs/screenshots/settings.png)
+![PurrCore menu bar popover](docs/screenshots/menu-panel.png)
+
+![PurrCore Hardware & Ports connection map](docs/screenshots/hardware.png)
+
+![PurrCore USB-C port inspector and pinout diagram](docs/screenshots/hardware-usbc.png)
+
+![PurrCore built-in Pet Studio](docs/screenshots/pet-studio.png)
 
 ## What it does
 
-- Changes the pet's running speed with CPU load (resting calmly when CPU stays below 3%), shows total Mac CPU share (`0–100%`) alongside `P`/`E` core cluster activity on Apple Silicon, and lets you display `CPU`, `GPU`, `memory`, `network`, `disk`, or `thermal` status in the menu bar (or switch via right-click on the pet).
-- Explains ~65 common macOS, WebKit, developer, and AI processes in plain language: `WindowServer` draws windows and screens, `kernel_task` handles drivers, power and temperature, and Spotlight processes search and index files.
-- Groups helper processes under their parent app, reports physical memory footprint (`ri_phys_footprint`), auto-sorts the popover's top consumers by `Memory` when `RAM` is selected in the menu bar (with a 1-click `CPU | Memory` toggle, plus hover/right-click actions to Reveal in Finder, Quit, or Force Quit user apps), and switches between live and historical rankings in Dashboard.
-- Shows Apple Silicon / macOS hardware GPU utilization (`IOAccelerator`), kernel memory pressure, Activity Monitor-aligned RAM breakdown, optional smart overload notifications, and history charts for CPU, GPU, memory, swap, network, and disk over 1 hour, 24 hours, or 7 days.
-- Includes 1-click in-app updates that check the latest commit hash on `main` and install verified builds without Gatekeeper prompts (can be toggled off in Settings).
-- Tracks observed awake time, excluding sleep and gaps while PurrCore is closed.
-- Tracks battery sessions and estimates full-charge awake time after enough observed discharges.
-- Reads available SSD health indicators on demand without continuous background `diskutil` polling. Unsupported readings stay **unknown**, including on external drives.
+- **Menu-bar pet & CPU/GPU/RAM monitor:** Animates your pet at the pace of CPU load (resting calmly below 3%), shows Apple Silicon `P`/`E` core clusters, hardware GPU utilization (`IOAccelerator`), kernel memory pressure, and lets you display `CPU`, `GPU`, `Memory`, `Network`, `Disk`, or `Thermal` next to the pet.
+- **Readable process groups:** Explains ~65 common macOS, WebKit, developer, and AI processes in plain language, groups helpers under their parent app, measures physical footprint (`ri_phys_footprint`), auto-sorts by `Memory` when `RAM` is shown in the menu bar, and offers 1-click Reveal / Quit / Force Quit for user apps.
+- **Zero-root Hardware & Ports inspector:**
+  - **Connection map:** Visual topology of your Mac (`Mac mini`, `MacBook`, `Mac Studio`, `iMac`) wired to each logical USB-C / Thunderbolt / HDMI port and connected device (`ADATA SC750`, `iPad`, displays, hubs).
+  - **Display & EDID diagnostics («Where did my 16 Hz go?»):** Compares checksum-verified **EDID declared Hz** vs **macOS offered Hz** vs **active Hz** + video link (`HBR3 × 4`, `HDR`, `VRR`), plus a 1-replug **Dock Check (A → B)** to verify whether a dock or hub is bottlenecking your monitor.
+  - **USB-C / Thunderbolt & E-Marker:** Reads active transports (`CC`, `USB2`, `USB3`, `DisplayPort`, `USB4`), distinguishes DP Alt Mode vs USB4 tunneling, decodes real USB-PD 3.0 `SOP'` E-Marker cable ratings (`3A/5A`, `60/100/240 W EPR`), and shows a specification-accurate oval USB-C pinout diagram (only highlighting signal pairs when orientation and active transports are known).
+  - **Peripheral batteries with honest freshness:** Tracks wireless HID/Bluetooth batteries without resetting measurement age on repeated reads, preserving last known values on disconnect and never turning unknown into `0%`.
+  - **Honest watts:** Single-snapshot battery flow (`V × I`) on MacBooks; honest unavailability on desktop Macs (never summing CPU+GPU as whole-Mac power), plus optional Home Assistant smart-plug power readout (token stored in macOS Keychain).
+- **Calm diagnostic status line:** Surfaces at most one verifiable fact in the popover (sustained high memory pressure ≥ 2 min, sustained high CPU, verified display Hz mismatch, or fresh low peripheral battery) and stays silent when nothing needs attention.
+- **Built-in Pet Studio:** Drop or paste (`⌘V`) any sprite sheet (`4×2`, `1×8`, `3×3`, custom), animated GIF/APNG, or single pet photo (PNG, JPEG, WebP, HEIC, TIFF). Auto-detects grids or single photos, trims uneven AI margins, removes solid or fake-checkerboard backgrounds (with white/black fur protection, Vision mask, and a «What was removed?» mask check), aligns paws, and includes a universal prompt for **any AI chat** (ChatGPT, Gemini, Claude, Grok).
+- **Local history, awake time & SSD health:** 7-day SQLite history (`1h`, `24h`, `7d`), awake-time and battery discharge tracking, on-demand read-only internal & external SSD SMART indicators.
+- **Instant language switch & in-app updates:** Switch between `System`, `English`, and `Русский` instantly without restarting, and update in 1 click directly from GitHub commits.
 
-SwiftUI + AppKit, native system APIs, and SQLite. No separate daemon or third-party runtime packages.
-The interface follows the system language: Russian or English. Both READMEs describe the same features.
+SwiftUI + AppKit, native system APIs, and SQLite. Zero telemetry, zero background daemons, zero third-party runtime packages.
 
 ## Install or build
 
@@ -38,7 +45,7 @@ brew install --cask alexandryasukaitisss-cmd/tap/purrcore
 
 ### Option 2: Download prebuilt archive
 
-Download `PurrCore-0.7.2-macos-arm64.zip` from [GitHub Releases](https://github.com/alexandryasukaitisss-cmd/purrcore/releases/latest), unzip, and move `PurrCore.app` to `/Applications`.
+Download `PurrCore-0.7.3-macos-arm64.zip` from [GitHub Releases](https://github.com/alexandryasukaitisss-cmd/purrcore/releases/latest), unzip, and move `PurrCore.app` to `/Applications`.
 
 > [!NOTE]
 > **First launch on macOS (not Apple-notarized):** Prebuilt releases are ad-hoc signed, so macOS Gatekeeper will show *"Apple could not verify 'PurrCore' is free of malware"* on first launch. To open it once:
@@ -47,7 +54,7 @@ Download `PurrCore-0.7.2-macos-arm64.zip` from [GitHub Releases](https://github.
 
 ### Option 3: Build from source
 
-Requires macOS 14+ and a Swift 6 toolchain. Tested on Apple Silicon and Intel CI runners.
+Requires macOS 14+ and a Swift 6 toolchain. Tested on Apple Silicon and Intel CI runners (`macos-15`, `macos-15-intel`, `macos-26`).
 
 ```bash
 swift test
@@ -55,40 +62,17 @@ bash script/build_and_run.sh build
 open dist/PurrCore.app
 ```
 
-The build creates `dist/PurrCore.app` and `dist/purrcorectl` with a local ad-hoc signature.
-It is not a notarized release. To keep login-item registration stable, move the app to `/Applications`
-and enable launch at login in settings.
+## Make your own running pet (Pet Studio)
 
-## Make your own running pet
+1. Open **Settings → Open Pet Studio**.
+2. Drop or paste (`⌘V`) a single photo of your pet (instant gentle bounce or sticker — no AI required), an animated GIF, or a sprite sheet from **any AI chat** (ChatGPT, Gemini, Claude, Grok — copy the built-in universal prompt in 1 click).
+3. Verify the grid lines, background mask («What was removed?»), and real-size Light/Dark menu bar preview, then click **Apply Pet**.
 
-1. Open PurrCore settings and choose a photo of **any pet**.
-2. Copy the prepared task and paste it into Codex on the same Mac. The task points to a local reference copy.
-3. Ask Codex to generate an eight-frame running cycle. Generation depends on the image tool available in Codex.
-4. Import the resulting PNG in settings. The new pet runs with CPU load and survives app restarts.
-
-Format: **8 equal cells in one horizontal PNG strip**, preferably 3072×384 pixels with transparent background.
-Keep the whole pet inside every cell, at the same scale and baseline. Files must be at most 20 MB.
-PurrCore removes shared transparent margins without changing the scale of individual poses.
-A badly aligned strip can look uneven; PurrCore cannot check the animal's anatomy.
-You can replace the photo or animation, remove the reference photo, or restore the built-in cat.
-
-PurrCore does not generate images or upload photos. It saves a reference copy up to 1024 pixels without
-source metadata. If you generate through Codex, the selected image service processes that copy.
-Removing the reference photo leaves an already imported animation intact.
+PurrCore processes everything 100% locally on your Mac and never uploads your photos.
 
 ## Local data
 
-Data lives in `~/Library/Application Support/PurrCore/`. Each Mac has its own database and pet assets.
-There is no telemetry or synchronization. Resource history is retained for seven days.
-Completed awake-time sessions and task markers are also cleared after seven days.
-Battery sessions are kept indefinitely by default. Settings offer 30, 90 or 365 days for completed discharges, with confirmation before deleting old records. The active discharge is kept. Pet assets remain until you remove them.
-
-The database stores resource aggregates, process group names, and optional task identifiers and labels.
-It does not store command lines, window titles, document contents, or task contents.
-Do not publish your runtime database or personal reference photos.
-
-SSD indicators depend on macOS and the drive controller. Connection speed and free space do not prove
-physical health. PurrCore does not run disk self-tests or repairs.
+Data lives in `~/Library/Application Support/PurrCore/`. Each Mac has its own SQLite database and pet assets. There is no telemetry or cloud sync. Home Assistant smart-plug tokens (if configured) are stored in macOS Keychain.
 
 ## Optional command-line tool
 
@@ -101,16 +85,8 @@ physical health. PurrCore does not run disk self-tests or repairs.
 ./dist/purrcorectl run --source example --task-id demo --label "Example task" -- your-command
 ```
 
-`live` prints a JSON snapshot (including per-core load, memory breakdown, swap, and top processes) without opening the history database. `history`, `top`, `usage`, and `ssd` export structured JSON for scripting. `run` records start/end markers and prints a resource summary.
-A task runner such as MemPalace can use this interface; it is not an app dependency.
-
 ## Inspiration and license
 
-[RunCat](https://github.com/Kyome22/menubar_runcat) and
-[RunCatNeo](https://github.com/runcat-dev/RunCatNeo) inspired CPU-driven running and layer-based animation.
-[StillCore](https://stillcore.app/) inspired the compact resource-monitor concept.
-PurrCore adds readable process groups, local history, awake-time tracking, SSD indicators, and custom pets.
+[RunCat](https://github.com/Kyome22/menubar_runcat) and [RunCatNeo](https://github.com/runcat-dev/RunCatNeo) inspired CPU-driven running and layer-based animation. [StillCore](https://stillcore.app/) inspired the compact resource-monitor concept.
 
 Code and bundled artwork: [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
-The built-in cat artwork was generated for PurrCore. Original reference photos are not distributed.
-User-imported photos and animations retain their own rights.

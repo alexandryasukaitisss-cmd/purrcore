@@ -588,7 +588,10 @@ final class AppModel: ObservableObject {
                 ports: sampled.ports,
                 peripherals: sampled.peripherals,
                 builtInPower: sampled.builtInPower,
-                externalPlug: resolvedPlug
+                externalPlug: resolvedPlug,
+                macModelLabel: sampled.macModelLabel,
+                macSymbolName: sampled.macSymbolName,
+                macFormFactor: sampled.macFormFactor
             )
             guard let self else { return }
             self.hardware = combined

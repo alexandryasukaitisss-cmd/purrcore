@@ -218,6 +218,26 @@ final class HardwareInspectorTests: XCTestCase {
         XCTAssertTrue(processed.detectedSinglePhoto)
         XCTAssertEqual(processed.frames.count, 8) // gentle bounce frames
     }
+
+    func testVirtualDummyDisplayDetection() {
+        // BetterDisplay virtual HiDPI dummy (vendor 0xF0F0) must always be filtered out.
+        XCTAssertTrue(HardwareInspector.isVirtualDummyDisplay(vendorNumber: 0xF0F0, isBuiltIn: false, mirroredByOtherDisplay: true))
+        XCTAssertTrue(HardwareInspector.isVirtualDummyDisplay(vendorNumber: 0xF0F0, isBuiltIn: false, mirroredByOtherDisplay: false))
+        // Synthetic zero-vendor display mirrored by a physical monitor must be filtered out.
+        XCTAssertTrue(HardwareInspector.isVirtualDummyDisplay(vendorNumber: 0x0000, isBuiltIn: false, mirroredByOtherDisplay: true))
+        // Real external monitor (e.g. Xiaomi 0x61A9) and built-in Apple panel must never be filtered.
+        XCTAssertFalse(HardwareInspector.isVirtualDummyDisplay(vendorNumber: 0x61A9, isBuiltIn: false, mirroredByOtherDisplay: false))
+        XCTAssertFalse(HardwareInspector.isVirtualDummyDisplay(vendorNumber: 0x0610, isBuiltIn: true, mirroredByOtherDisplay: false))
+    }
+
+    func testResolveMacIdentityFormFactors() {
+        XCTAssertEqual(HardwareInspector.resolveMacIdentity(model: "Mac16,10", hasBattery: false).formFactor, .macMini)
+        XCTAssertEqual(HardwareInspector.resolveMacIdentity(model: "Mac15,12", hasBattery: true).formFactor, .macBook)
+        XCTAssertEqual(HardwareInspector.resolveMacIdentity(model: "MacBookPro18,3", hasBattery: false).formFactor, .macBook)
+        XCTAssertEqual(HardwareInspector.resolveMacIdentity(model: "Mac14,13", hasBattery: false).formFactor, .macStudio)
+        XCTAssertEqual(HardwareInspector.resolveMacIdentity(model: "Mac16,2", hasBattery: false).formFactor, .iMac)
+        XCTAssertEqual(HardwareInspector.resolveMacIdentity(model: "Mac14,8", hasBattery: false).formFactor, .macPro)
+    }
 }
 
 private extension Data {

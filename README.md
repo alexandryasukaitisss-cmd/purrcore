@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/alexandryasukaitisss-cmd/purrcore/actions/workflows/ci.yml/badge.svg)](https://github.com/alexandryasukaitisss-cmd/purrcore/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/alexandryasukaitisss-cmd/purrcore)](https://github.com/alexandryasukaitisss-cmd/purrcore/releases/latest)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+[![License: GPLv3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 
 [Русский](README.ru.md) · English
 
@@ -91,4 +91,4 @@ Data lives in `~/Library/Application Support/PurrCore/`. Each Mac has its own SQ
 
 [RunCat](https://github.com/Kyome22/menubar_runcat) and [RunCatNeo](https://github.com/runcat-dev/RunCatNeo) inspired CPU-driven running and layer-based animation. [StillCore](https://stillcore.app/) inspired the compact resource-monitor concept.
 
-Code and bundled artwork: [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+Code and bundled artwork: [GNU GPLv3](LICENSE). See [NOTICE](NOTICE) for upstream attribution.

@@ -20,7 +20,7 @@
     "pet",
     "local-first"
   ],
-  "license": "Apache-2.0",
+  "license": "GPL-3.0",
   "readme": "README.md",
   "readme_ru": "README.ru.md"
 }

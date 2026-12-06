@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/alexandryasukaitisss-cmd/purrcore/actions/workflows/ci.yml/badge.svg)](https://github.com/alexandryasukaitisss-cmd/purrcore/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/alexandryasukaitisss-cmd/purrcore)](https://github.com/alexandryasukaitisss-cmd/purrcore/releases/latest)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+[![License: GPLv3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 
 Русский · [English](README.md)
 
@@ -91,4 +91,4 @@ open dist/PurrCore.app
 
 [RunCat](https://github.com/Kyome22/menubar_runcat) и [RunCatNeo](https://github.com/runcat-dev/RunCatNeo) — бег в темпе CPU и анимация через слой. [StillCore](https://stillcore.app/) — идея компактного монитора ресурсов.
 
-Код и встроенные рисунки: [Apache License 2.0](LICENSE). Атрибуция — в [NOTICE](NOTICE).
+Код и встроенные рисунки: [GNU GPLv3](LICENSE). Атрибуция — в [NOTICE](NOTICE).

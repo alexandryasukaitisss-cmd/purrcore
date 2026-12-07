@@ -5,6 +5,7 @@ import SwiftUI
 enum DashboardSection: String, CaseIterable, Identifiable {
     case overview
     case hardware
+    case services
     case cpu
     case memory
     case network
@@ -18,6 +19,7 @@ enum DashboardSection: String, CaseIterable, Identifiable {
         switch self {
         case .overview: tr("Обзор")
         case .hardware: tr("Оборудование")
+        case .services: tr("Службы и туннели")
         case .cpu: tr("Процессор")
         case .memory: tr("Память")
         case .network: tr("Сеть")
@@ -31,6 +33,7 @@ enum DashboardSection: String, CaseIterable, Identifiable {
         switch self {
         case .overview: "chart.xyaxis.line"
         case .hardware: "cable.connector.horizontal"
+        case .services: "network"
         case .cpu: "cpu"
         case .memory: "memorychip"
         case .network: "arrow.up.arrow.down"
@@ -81,8 +84,10 @@ struct DashboardView: View {
             .navigationSplitViewColumnWidth(min: 175, ideal: 200, max: 225)
         } detail: {
             VStack(spacing: 0) {
-                dashboardToolbar
-                Divider()
+                if activeSection != .services {
+                    dashboardToolbar
+                    Divider()
+                }
                 detail(for: activeSection)
             }
             .background(Color(nsColor: .windowBackgroundColor))
@@ -94,6 +99,9 @@ struct DashboardView: View {
                 selection = requested
                 model.requestedDashboardSection = nil
             }
+        }
+        .onChange(of: activeSection, initial: true) { _, section in
+            model.networkServices.setServicesContext(selected: section == .services)
         }
         .onChange(of: model.requestedDashboardSection) { _, newSection in
             if let newSection {
@@ -166,6 +174,8 @@ struct DashboardView: View {
             OverviewDashboard(model: model)
         case .hardware:
             HardwareDashboard(model: model)
+        case .services:
+            NetworkServicesView(model: model.networkServices)
         case .cpu:
             ProcessorDashboard(model: model)
         case .memory:

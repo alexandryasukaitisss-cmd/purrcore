@@ -228,6 +228,7 @@ struct MenuPanel: View {
             }
 
             portsSummaryRow
+            servicesSummaryRow
 
             usageSummary
 
@@ -244,20 +245,36 @@ struct MenuPanel: View {
     private var portsSummaryRow: some View {
         let total = model.hardware.ports.count
         let active = model.hardware.ports.filter(\.isConnected).count
+        let summary = total > 0 ? tr("%@ из %@ заняты", String(active), String(total)) : nil
+        return summaryRow(tr("Порты"), icon: "cable.connector.horizontal", summary: summary) {
+            onOpenDashboard(.hardware, .ports)
+        }
+    }
+
+    private var servicesSummaryRow: some View {
+        let summary = model.networkServices.snapshot.map {
+            tr("%@ · туннели: %@", $0.tcpState.isUsable ? String($0.tcpCount) : "—", String($0.tunnelCount))
+        }
+        return summaryRow(tr("Службы и туннели"), icon: "network", summary: summary) {
+            onOpenDashboard(.services, nil)
+        }
+    }
+
+    private func summaryRow(_ title: String, icon: String, summary: String?, action: @escaping () -> Void) -> some View {
         return Button {
             NSApp.activate(ignoringOtherApps: true)
-            onOpenDashboard(.hardware, .ports)
+            action()
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: "cable.connector.horizontal")
+                Image(systemName: icon)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
-                Text(tr("Порты"))
+                Text(title)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.primary)
                 Spacer(minLength: 6)
-                if total > 0 {
-                    Text(tr("%@ из %@ заняты", String(active), String(total)))
+                if let summary {
+                    Text(summary)
                         .font(.caption)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -276,7 +293,7 @@ struct MenuPanel: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(total > 0 ? tr("Порты: %@ из %@ заняты", String(active), String(total)) : tr("Порты"))
+        .accessibilityLabel([title, summary].compactMap { $0 }.joined(separator: ": "))
     }
 
     @ViewBuilder
@@ -363,7 +380,7 @@ struct MenuPanel: View {
                         .fill(Color.primary.opacity(0.08))
                         .frame(width: 1)
                 }
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .center, spacing: 2) {
                     Text(cell.label)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
@@ -377,7 +394,7 @@ struct MenuPanel: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .center)
             }
         }
         .background(Color.primary.opacity(0.035))

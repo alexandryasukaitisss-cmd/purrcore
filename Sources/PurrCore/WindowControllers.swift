@@ -8,12 +8,15 @@ final class DashboardWindowController: NSObject, NSWindowDelegate {
 
     func show(model: AppModel, section: DashboardSection = .overview, hardwareFocus: HardwareFocusArea? = nil) {
         activeModel = model
+        if section != .services { model.networkServices.setServicesContext(selected: false) }
         model.requestedDashboardSection = section
         model.requestedHardwareFocus = hardwareFocus
         model.setSurface(.dashboard, active: true)
         if let window = windowController?.window {
             NSApp.activate(ignoringOtherApps: true)
+            if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
+            updateServicesVisibility(window)
             return
         }
 
@@ -35,9 +38,28 @@ final class DashboardWindowController: NSObject, NSWindowDelegate {
         windowController = controller
         NSApp.activate(ignoringOtherApps: true)
         controller.showWindow(nil)
+        updateServicesVisibility(window)
+    }
+
+    private func updateServicesVisibility(_ window: NSWindow) {
+        guard window === windowController?.window else { return }
+        activeModel?.networkServices.setServicesContext(visible: window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible))
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        if let window = notification.object as? NSWindow { updateServicesVisibility(window) }
+    }
+
+    func windowWillMiniaturize(_ notification: Notification) {
+        activeModel?.networkServices.setServicesContext(visible: false)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        if let window = notification.object as? NSWindow { updateServicesVisibility(window) }
     }
 
     func windowWillClose(_ notification: Notification) {
+        activeModel?.networkServices.setServicesContext(visible: false, selected: false)
         activeModel?.setSurface(.dashboard, active: false)
         activeModel = nil
         windowController?.window?.contentViewController = nil

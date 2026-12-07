@@ -31,7 +31,7 @@ final class AppUpdater: ObservableObject {
         let rawSHA = info?["GitCommitSHA"] as? String
         self.localCommitSHA = CommitUpdateEvaluator.normalizeSHA(rawSHA)
         self.localShortSHA = localCommitSHA.map(CommitUpdateEvaluator.shortSHA) ?? "dev"
-        self.localVersion = (info?["CFBundleShortVersionString"] as? String) ?? "0.7.5"
+        self.localVersion = (info?["CFBundleShortVersionString"] as? String) ?? "0.8.0"
 
         startPeriodicChecks()
     }

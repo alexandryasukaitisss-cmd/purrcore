@@ -295,6 +295,10 @@ final class PurrCoreAppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 services.dashboardController.show(model: services.model, section: .hardware)
             }
+        } else if arguments.contains("--show-services") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                services.dashboardController.show(model: services.model, section: .services)
+            }
         } else if arguments.contains("--show-dashboard") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 services.dashboardController.show(model: services.model)

@@ -200,6 +200,150 @@ enum HistoryRange: Int, CaseIterable, Identifiable {
     }
 }
 
+/// Kept separate from the periodic CPU and memory publications. Nothing is collected at init.
+@MainActor
+final class NetworkServicesState: ObservableObject {
+    struct TrafficKey: Hashable {
+        let pid: Int32
+        let startTime: UInt64
+        init?(_ process: ServiceProcess) {
+            guard let pid = process.pid, pid > 0, let startTime = process.startTime, startTime > 0 else { return nil }
+            self.pid = pid
+            self.startTime = startTime
+        }
+    }
+
+    @Published private(set) var snapshot: NetworkServicesSnapshot?
+    @Published private(set) var isLoading = false
+    @Published private(set) var includeUDP = false
+    @Published private(set) var trafficDeltas: [TrafficKey: ServiceTraffic] = [:]
+    @Published private(set) var trafficDeltaDuration: TimeInterval?
+    private var previousTraffic: [TrafficKey: ServiceTraffic] = [:]
+    private var previousTrafficDate: Date?
+    private var servicesGate = ServicesCollectionGate()
+    private var servicesTask: Task<Void, Never>?
+
+    enum AccessStatus {
+        case idle, checking(ServiceSelection), finished(ServiceSelection, [ServiceCheckOutcome])
+    }
+    @Published private(set) var accessStatus = AccessStatus.idle
+    private var accessTask: Task<Void, Never>?
+    private var accessGeneration: UInt64 = 0
+
+    // Sole entry point for network checks. Refresh, selection, and visibility handlers only cancel.
+    func checkAccess(_ plan: ServiceAccessPlan, selection: ServiceSelection, snapshotDate: Date) {
+        guard servicesGate.isActive, !isLoading, snapshot?.date == snapshotDate else { return }
+        cancelAccessCheck()
+        let generation = accessGeneration
+        accessStatus = .checking(selection)
+        accessTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let outcomes = await plan.run()
+            guard !Task.isCancelled, let self, self.accessGeneration == generation,
+                  self.servicesGate.isActive, self.snapshot?.date == snapshotDate else { return }
+            self.accessStatus = .finished(selection, outcomes)
+            self.accessTask = nil
+        }
+    }
+
+    func cancelAccessCheck() {
+        accessGeneration &+= 1
+        accessTask?.cancel()
+        accessTask = nil
+        if case .idle = accessStatus { return }
+        accessStatus = .idle
+    }
+
+    func trafficDelta(for process: ServiceProcess) -> ServiceTraffic? {
+        guard let key = TrafficKey(process) else { return nil }
+        return trafficDeltas[key]
+    }
+
+    func setServicesContext(visible: Bool? = nil, selected: Bool? = nil) {
+        if visible == false || selected == false { cancelAccessCheck() }
+        applyServicesAction(servicesGate.update(visible: visible, selected: selected))
+    }
+
+    func setServicesUDP(_ enabled: Bool) {
+        guard enabled != includeUDP else { return }
+        includeUDP = enabled
+        refreshServices()
+    }
+
+    func refreshServices() {
+        applyServicesAction(servicesGate.refresh())
+    }
+
+    private func applyServicesAction(_ action: ServicesCollectionGate.Action) {
+        guard action != .none else { return }
+        cancelAccessCheck()
+        servicesTask?.cancel()
+        servicesTask = nil
+        guard case let .collect(generationID) = action else {
+            isLoading = false
+            previousTraffic = [:]
+            previousTrafficDate = nil
+            trafficDeltas = [:]
+            trafficDeltaDuration = nil
+            return
+        }
+        isLoading = true
+        servicesTask = Task { [weak self, includeUDP] in
+            let snapshot = await NetworkServicesCollector.collect(includeUDP: includeUDP) { [weak self] inventory in
+                guard !Task.isCancelled, let self, self.servicesGate.accepts(generationID) else { return }
+                self.snapshot = inventory
+                self.isLoading = false
+            }
+            guard !Task.isCancelled, let self, self.servicesGate.finish(generationID) else { return }
+            if let snapshot, snapshot.trafficState == .available {
+                self.recordTrafficSample(from: snapshot)
+            } else {
+                self.trafficDeltas = [:]
+                self.trafficDeltaDuration = nil
+            }
+            self.snapshot = snapshot
+            self.isLoading = false
+            self.servicesTask = nil
+        }
+    }
+
+    private func recordTrafficSample(from snapshot: NetworkServicesSnapshot) {
+        let now = Date()
+        var current: [TrafficKey: ServiceTraffic] = [:]
+        for listener in snapshot.listeners {
+            if let key = TrafficKey(listener.process), let traffic = listener.process.traffic {
+                current[key] = traffic
+            }
+        }
+        for tunnel in snapshot.tunnels {
+            if let key = TrafficKey(tunnel.process), let traffic = tunnel.process.traffic {
+                current[key] = traffic
+            }
+        }
+        var deltas: [TrafficKey: ServiceTraffic] = [:]
+        if !previousTraffic.isEmpty {
+            for (key, traffic) in current {
+                if let old = previousTraffic[key], let delta = traffic.delta(since: old) {
+                    deltas[key] = delta
+                }
+            }
+            if let prevDate = previousTrafficDate {
+                let elapsed = now.timeIntervalSince(prevDate)
+                trafficDeltaDuration = elapsed >= 1 ? elapsed : nil
+            } else {
+                trafficDeltaDuration = nil
+            }
+        } else {
+            trafficDeltaDuration = nil
+        }
+        trafficDeltas = deltas
+        previousTraffic = current
+        previousTrafficDate = now
+    }
+
+    deinit { servicesTask?.cancel(); accessTask?.cancel() }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var snapshot = SystemSnapshot.empty
@@ -217,6 +361,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var battery: BatterySnapshot?
     @Published private(set) var usageReport = UsageReport.empty
     @Published private(set) var isPetResting = false
+    let networkServices = NetworkServicesState()
     @Published private(set) var hardware = HardwareSnapshot.empty
     @Published private(set) var hardwareLoading = false
     @Published private(set) var diagnosticVerdict: DiagnosticVerdict?
@@ -672,6 +817,7 @@ final class AppModel: ObservableObject {
         terminationWaiters.append(completion)
         guard !isPreparingForTermination else { return }
         isPreparingForTermination = true
+        networkServices.setServicesContext(visible: false)
         monitorTask?.cancel()
         ssdDebounceTask?.cancel()
         let currentBattery = StorageAndPowerSampler.sampleBattery()

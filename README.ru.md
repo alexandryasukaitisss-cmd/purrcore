@@ -1,7 +1,7 @@
 # PurrCore
 
-[![CI](https://github.com/alexandryasukaitisss-cmd/purrcore/actions/workflows/ci.yml/badge.svg)](https://github.com/alexandryasukaitisss-cmd/purrcore/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/alexandryasukaitisss-cmd/purrcore)](https://github.com/alexandryasukaitisss-cmd/purrcore/releases/latest)
+[![CI](https://github.com/aliaksandryasiukatsis/purrcore/actions/workflows/ci.yml/badge.svg)](https://github.com/aliaksandryasiukatsis/purrcore/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/aliaksandryasiukatsis/purrcore)](https://github.com/aliaksandryasiukatsis/purrcore/releases/latest)
 [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 
 Русский · [English](README.md)
@@ -43,12 +43,12 @@ SwiftUI + AppKit, нативные системные API и SQLite. Ноль т
 ### Вариант 1: Homebrew Cask (macOS 14+, Apple Silicon)
 
 ```bash
-brew install --cask alexandryasukaitisss-cmd/tap/purrcore
+brew install --cask aliaksandryasiukatsis/tap/purrcore
 ```
 
 ### Вариант 2: Готовый архив из GitHub Releases
 
-Скачай `PurrCore-0.7.5-macos-arm64.zip` из [GitHub Releases](https://github.com/alexandryasukaitisss-cmd/purrcore/releases/latest), распакуй и перенеси `PurrCore.app` в `/Applications`.
+Скачай `PurrCore-0.7.5-macos-arm64.zip` из [GitHub Releases](https://github.com/aliaksandryasiukatsis/purrcore/releases/latest), распакуй и перенеси `PurrCore.app` в `/Applications`.
 
 > [!NOTE]
 > **Первый запуск на macOS (без платной нотаризации Apple):** Готовые сборки подписаны ad-hoc, поэтому при первом запуске Gatekeeper покажет предупреждение *«Apple не удалось подтвердить, что файл «PurrCore» не содержит вредоносного ПО»*. Чтобы открыть один раз:

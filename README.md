@@ -1,7 +1,7 @@
 # PurrCore
 
-[![CI](https://github.com/alexandryasukaitisss-cmd/purrcore/actions/workflows/ci.yml/badge.svg)](https://github.com/alexandryasukaitisss-cmd/purrcore/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/alexandryasukaitisss-cmd/purrcore)](https://github.com/alexandryasukaitisss-cmd/purrcore/releases/latest)
+[![CI](https://github.com/aliaksandryasiukatsis/purrcore/actions/workflows/ci.yml/badge.svg)](https://github.com/aliaksandryasiukatsis/purrcore/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/aliaksandryasiukatsis/purrcore)](https://github.com/aliaksandryasiukatsis/purrcore/releases/latest)
 [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 
 [Русский](README.ru.md) · English
@@ -43,12 +43,12 @@ SwiftUI + AppKit, native system APIs, and SQLite. Zero telemetry, zero backgroun
 ### Option 1: Homebrew Cask (macOS 14+, Apple Silicon)
 
 ```bash
-brew install --cask alexandryasukaitisss-cmd/tap/purrcore
+brew install --cask aliaksandryasiukatsis/tap/purrcore
 ```
 
 ### Option 2: Download prebuilt archive
 
-Download `PurrCore-0.7.5-macos-arm64.zip` from [GitHub Releases](https://github.com/alexandryasukaitisss-cmd/purrcore/releases/latest), unzip, and move `PurrCore.app` to `/Applications`.
+Download `PurrCore-0.7.5-macos-arm64.zip` from [GitHub Releases](https://github.com/aliaksandryasiukatsis/purrcore/releases/latest), unzip, and move `PurrCore.app` to `/Applications`.
 
 > [!NOTE]
 > **First launch on macOS (not Apple-notarized):** Prebuilt releases are ad-hoc signed, so macOS Gatekeeper will show *"Apple could not verify 'PurrCore' is free of malware"* on first launch. To open it once:

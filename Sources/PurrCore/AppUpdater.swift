@@ -14,7 +14,7 @@ final class AppUpdater: ObservableObject {
         case failed(String)
     }
 
-    static let repository = "alexandryasukaitisss-cmd/purrcore"
+    static let repository = "aliaksandryasiukatsis/purrcore"
     private static let checkIntervalSeconds: TimeInterval = 6 * 3_600
     private static let lastCheckDefaultsKey = "lastCommitUpdateCheckTimestamp"
 

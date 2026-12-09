@@ -113,7 +113,7 @@ final class V060FeaturesTests: XCTestCase {
         let headData = """
         {
           "sha": "\(shaNew)",
-          "html_url": "https://github.com/alexandryasukaitisss-cmd/purrcore/commit/\(shaNew)",
+          "html_url": "https://github.com/aliaksandryasiukatsis/purrcore/commit/\(shaNew)",
           "commit": { "message": "Feat: add GPU monitoring\\n\\nDetails" }
         }
         """.data(using: .utf8)!
@@ -121,7 +121,7 @@ final class V060FeaturesTests: XCTestCase {
         XCTAssertEqual(head.firstLineMessage, "Feat: add GPU monitoring")
 
         let manifestOld = CommitBuildManifest(
-            repo: "alexandryasukaitisss-cmd/purrcore",
+            repo: "aliaksandryasiukatsis/purrcore",
             branch: "main",
             sha: shaOld,
             shortSHA: "1111111",
@@ -129,7 +129,7 @@ final class V060FeaturesTests: XCTestCase {
             commitTitle: "Old commit",
             publishedAt: "2026-11-26T12:00:00Z",
             assetName: "PurrCore-macos-arm64.zip",
-            assetURL: "https://github.com/alexandryasukaitisss-cmd/purrcore/releases/download/latest-main/PurrCore-macos-arm64.zip",
+            assetURL: "https://github.com/aliaksandryasiukatsis/purrcore/releases/download/latest-main/PurrCore-macos-arm64.zip",
             sha256: String(repeating: "a", count: 64)
         )
 
@@ -138,13 +138,13 @@ final class V060FeaturesTests: XCTestCase {
             localSHA: shaOld,
             headCommit: head,
             manifest: manifestOld,
-            repository: "alexandryasukaitisss-cmd/purrcore"
+            repository: "aliaksandryasiukatsis/purrcore"
         )
         XCTAssertEqual(pending, .buildInProgress(headSHA: shaNew))
 
         // Manifest caught up to shaNew -> updateAvailable for local shaOld
         let manifestNew = CommitBuildManifest(
-            repo: "alexandryasukaitisss-cmd/purrcore",
+            repo: "aliaksandryasiukatsis/purrcore",
             branch: "main",
             sha: shaNew,
             shortSHA: "2222222",
@@ -152,14 +152,14 @@ final class V060FeaturesTests: XCTestCase {
             commitTitle: "Feat: add GPU monitoring",
             publishedAt: "2026-11-26T12:05:00Z",
             assetName: "PurrCore-macos-arm64.zip",
-            assetURL: "https://github.com/alexandryasukaitisss-cmd/purrcore/releases/download/latest-main/PurrCore-macos-arm64.zip",
+            assetURL: "https://github.com/aliaksandryasiukatsis/purrcore/releases/download/latest-main/PurrCore-macos-arm64.zip",
             sha256: String(repeating: "b", count: 64)
         )
         let available = CommitUpdateEvaluator.resolve(
             localSHA: shaOld,
             headCommit: head,
             manifest: manifestNew,
-            repository: "alexandryasukaitisss-cmd/purrcore"
+            repository: "aliaksandryasiukatsis/purrcore"
         )
         if case .updateAvailable(let candidate) = available {
             XCTAssertEqual(candidate.shortSHA, "2222222")
@@ -173,7 +173,7 @@ final class V060FeaturesTests: XCTestCase {
             localSHA: shaNew,
             headCommit: head,
             manifest: manifestNew,
-            repository: "alexandryasukaitisss-cmd/purrcore"
+            repository: "aliaksandryasiukatsis/purrcore"
         )
         XCTAssertEqual(current, .upToDate(sha: shaNew))
     }
